@@ -1,0 +1,356 @@
+import base64
+import contextlib
+import hashlib
+import io
+import json
+import tempfile
+import time
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import Mock, patch
+from zipfile import ZipFile
+
+import boto3
+from botocore.stub import ANY, Stubber
+
+from quicksight_migration.aws import apply_plan, connect, import_source, verify_bindings, wait_for_job
+from quicksight_migration.cli import main
+from quicksight_migration.model import Environment, MigrationError, build_plan, config_from, load_plan
+
+
+SOURCE = "111122223333"
+TARGET = "444455556666"
+REGION = "us-east-1"
+DEV = "dev-reporting"
+PROD = "prod-reporting"
+KEY = "manifests/sales.json"
+
+
+def arn(kind, asset, account=SOURCE):
+    return f"arn:aws:quicksight:{REGION}:{account}:{kind}/{asset}"
+
+
+def aws_client(service):
+    return boto3.client(
+        service, aws_access_key_id="dummy", aws_secret_access_key="dummy", region_name=REGION
+    )
+
+
+def fixture_assets():
+    return {
+        "dashboard/operations": {
+            "dashboardId": "operations",
+            "definition": {"dataSetIdentifierDeclarations": [{"dataSetArn": arn("dataset", "sales")}]},
+        },
+        "dataset/sales": {
+            "dataSetId": "sales",
+            "logicalTableMap": {"joined": {"source": {"dataSetArn": arn("dataset", "base")}}},
+        },
+        "dataset/base": {
+            "dataSetId": "base",
+            "physicalTableMap": {"csv": {"s3Source": {"dataSourceArn": arn("datasource", "sales")}}},
+        },
+        "datasource/sales": {
+            "dataSourceId": "sales",
+            "type": "S3",
+            "dataSourceParameters": {
+                "s3Parameters": {"manifestFileLocation": {"bucket": DEV, "key": KEY}}
+            },
+        },
+    }
+
+
+def add_readback(stub, *, bucket=PROD, prefix="", dataset_account=TARGET):
+    account = {"AwsAccountId": TARGET}
+    stub.add_response("describe_dashboard", {"Dashboard": {
+        "Arn": arn("dashboard", prefix + "operations", TARGET),
+        "Version": {
+            "Status": "CREATION_SUCCESSFUL",
+            "DataSetArns": [arn("dataset", prefix + "sales", dataset_account)],
+        },
+    }}, {**account, "DashboardId": prefix + "operations"})
+    if dataset_account != TARGET:
+        return
+    stub.add_response("describe_data_set", {"DataSet": {
+        "Arn": arn("dataset", prefix + "sales", TARGET),
+        "LogicalTableMap": {"joined": {
+            "Alias": "base",
+            "Source": {"DataSetArn": arn("dataset", prefix + "base", TARGET)},
+        }},
+    }}, {**account, "DataSetId": prefix + "sales"})
+    stub.add_response("describe_data_set", {"DataSet": {
+        "Arn": arn("dataset", prefix + "base", TARGET),
+        "PhysicalTableMap": {"csv": {"S3Source": {
+            "DataSourceArn": arn("datasource", prefix + "sales", TARGET),
+            "InputColumns": [{"Name": "id", "Type": "STRING"}],
+        }}},
+    }}, {**account, "DataSetId": prefix + "base"})
+    stub.add_response("describe_data_source", {"DataSource": {
+        "Arn": arn("datasource", prefix + "sales", TARGET),
+        "Type": "S3",
+        "Status": "CREATION_SUCCESSFUL",
+        "DataSourceParameters": {"S3Parameters": {"ManifestFileLocation": {"Bucket": bucket, "Key": KEY}}},
+    }}, {**account, "DataSourceId": prefix + "sales"})
+
+
+class MigrationTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.config_path = self.root / "migration.json"
+        self.plan_path = self.root / "promotion.plan.json"
+        self.bundle = self.root / "export.qs"
+        self.config = {
+            "source": {"account_id": SOURCE, "region": REGION},
+            "target": {"account_id": TARGET, "region": REGION},
+            "dashboard_ids": ["operations"],
+            "bindings": {"sales": {"manifest": f"s3://{PROD}/{KEY}"}},
+        }
+        self.write_config()
+        self.write_bundle()
+
+    def write_config(self):
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+
+    def write_bundle(self, assets=None):
+        with ZipFile(self.bundle, "w") as archive:
+            for name, document in (assets or fixture_assets()).items():
+                archive.writestr(f"{name}.json", json.dumps(document))
+
+    def plan(self):
+        return build_plan(self.bundle, config_from(self.config_path))
+
+    def run_cli(self, *arguments):
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            code = main([str(item) for item in arguments])
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_export_plan_apply_verify_with_sdk_contracts(self):
+        config = deepcopy(self.config)
+        config["prefix"] = "prod-"
+        self.config = config
+        self.write_config()
+        plan = self.plan()
+        job_id = {"AwsAccountId": TARGET, "AssetBundleImportJobId": "qsm-" + plan["plan_id"]}
+        exported = self.root / "download.qs"
+        source_client = aws_client("quicksight")
+        target_client = aws_client("quicksight")
+        sessions = [Mock(), Mock(), Mock()]
+        sessions[0].get_partition_for_region.return_value = "aws"
+        sessions[0].client.return_value = source_client
+        for session in sessions[1:]:
+            session.client.return_value = target_client
+        export_req = {"AwsAccountId": SOURCE, "AssetBundleExportJobId": "qsm-export-fixture"}
+        export_options = {
+            "ResourceArns": [arn("dashboard", "operations")],
+            "IncludeAllDependencies": True,
+            "IncludePermissions": False,
+            "ExportFormat": "QUICKSIGHT_JSON",
+        }
+        with Stubber(source_client) as source, Stubber(target_client) as target:
+            source.add_response("start_asset_bundle_export_job", {}, {**export_req, **export_options})
+            source.add_response("describe_asset_bundle_export_job", {
+                **export_options, "JobStatus": "SUCCESSFUL", "DownloadUrl": "https://example.invalid/asset.qs"
+            }, export_req)
+            target.add_client_error(
+                "describe_asset_bundle_import_job", service_error_code="ResourceNotFoundException",
+                expected_params=job_id,
+            )
+            target.add_response("start_asset_bundle_import_job", {}, {
+                **job_id,
+                "AssetBundleImportSource": {"Body": self.bundle.read_bytes()},
+                "OverrideParameters": plan["override_parameters"],
+                "FailureAction": "ROLLBACK",
+            })
+            target.add_response("describe_asset_bundle_import_job", {"JobStatus": "IN_PROGRESS"}, job_id)
+            target.add_response("describe_asset_bundle_import_job", {"JobStatus": "SUCCESSFUL"}, job_id)
+            add_readback(target, prefix="prod-")
+            add_readback(target, prefix="prod-")
+            with (patch("quicksight_migration.aws.connect", side_effect=sessions),
+                  patch("quicksight_migration.aws.uuid.uuid4", return_value=Mock(hex="fixture")),
+                  patch("quicksight_migration.aws.urllib.request.urlopen", return_value=io.BytesIO(self.bundle.read_bytes())),
+                  patch("quicksight_migration.aws.time.sleep"),
+                  patch("quicksight_migration.model.time.time", return_value=plan["created_at"])):
+                self.assertEqual(self.run_cli("export", "--config", self.config_path, "--output", exported)[0], 0)
+                self.assertEqual(exported.read_bytes(), self.bundle.read_bytes())
+                code, output, errors = self.run_cli(
+                    "plan", "--config", self.config_path, "--bundle", exported, "--output", self.plan_path
+                )
+                self.assertEqual((code, errors), (0, ""))
+                self.assertIn("prod-operations -> prod-sales -> prod-base -> prod-sales", output)
+                self.assertEqual(load_plan(self.plan_path), plan)
+                for args in (
+                    ("apply", "--plan", self.plan_path, "--bundle", exported),
+                    ("verify", "--plan", self.plan_path),
+                ):
+                    code, output, errors = self.run_cli(*args)
+                    self.assertEqual((code, errors), (0, ""))
+                    self.assertIn("Verified 1", output)
+            source.assert_no_pending_responses()
+            target.assert_no_pending_responses()
+
+    def test_resume_does_not_start_a_second_import(self):
+        plan = self.plan()
+        req = {"AwsAccountId": TARGET, "AssetBundleImportJobId": "qsm-" + plan["plan_id"]}
+        client = aws_client("quicksight")
+        session = Mock()
+        session.client.return_value = client
+        with Stubber(client) as stub, patch("quicksight_migration.aws.connect", return_value=session):
+            stub.add_response("describe_asset_bundle_import_job", {"JobStatus": "SUCCESSFUL"}, req)
+            stub.add_response("describe_asset_bundle_import_job", {"JobStatus": "SUCCESSFUL"}, req)
+            add_readback(stub)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(apply_plan(self.bundle, plan, 1, 1), 1)
+            stub.assert_no_pending_responses()
+
+    def test_failed_rollback_reports_failure(self):
+        describe = Mock(side_effect=[
+            {"JobStatus": "FAILED_ROLLBACK_IN_PROGRESS"},
+            {"JobStatus": "FAILED_ROLLBACK_COMPLETED", "Errors": [{"Type": "AccessDenied"}]},
+        ])
+        with patch("quicksight_migration.aws.time.sleep"):
+            with self.assertRaisesRegex(MigrationError, "FAILED_ROLLBACK_COMPLETED.*AccessDenied"):
+                wait_for_job(describe, "job", 2, 1)
+
+    def test_poll_timeout_includes_the_job_id(self):
+        with patch("quicksight_migration.aws.time.monotonic", side_effect=[100, 102]):
+            with self.assertRaisesRegex(MigrationError, "timed out waiting for job fixture"):
+                wait_for_job(lambda: {"JobStatus": "IN_PROGRESS"}, "fixture", 1, 1)
+
+    def test_modified_bundle_never_connects_to_aws(self):
+        plan = self.plan()
+        self.bundle.write_bytes(self.bundle.read_bytes() + b"changed")
+        with patch("quicksight_migration.aws.connect") as session:
+            with self.assertRaisesRegex(MigrationError, "bundle changed"):
+                apply_plan(self.bundle, plan, 1, 1)
+            session.assert_not_called()
+
+    def test_expired_plan_never_connects_to_aws(self):
+        plan = self.plan()
+        plan["created_at"] = int(time.time()) - 14 * 86400
+        with patch("quicksight_migration.aws.connect") as session:
+            with self.assertRaisesRegex(MigrationError, "safe import window"):
+                apply_plan(self.bundle, plan, 1, 1)
+            session.assert_not_called()
+
+    def test_changed_plan_is_rejected(self):
+        plan = self.plan()
+        plan["target"]["account_id"] = SOURCE
+        self.plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        with self.assertRaisesRegex(MigrationError, "changed after creation"):
+            load_plan(self.plan_path)
+
+    def test_same_environment_requires_prefix(self):
+        self.config["target"]["account_id"] = SOURCE
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "require a target prefix"):
+            self.plan()
+
+    def test_foreign_source_arn_is_rejected_offline(self):
+        assets = fixture_assets()
+        assets["dataset/base"]["physicalTableMap"]["csv"]["s3Source"]["dataSourceArn"] = arn(
+            "datasource", "sales", TARGET
+        )
+        self.write_bundle(assets)
+        with self.assertRaisesRegex(MigrationError, "ARN does not belong"):
+            self.plan()
+
+    def test_missing_binding_and_unsupported_connector_fail_offline(self):
+        for mode in ("missing", "athena"):
+            with self.subTest(mode=mode):
+                assets = fixture_assets()
+                if mode == "missing":
+                    del assets["datasource/sales"]
+                    expected = "exactly match"
+                else:
+                    assets["datasource/sales"]["type"] = "ATHENA"
+                    expected = "supports S3"
+                self.write_bundle(assets)
+                with self.assertRaisesRegex(MigrationError, expected):
+                    self.plan()
+
+    def test_wrong_target_account_is_rejected(self):
+        client = aws_client("sts")
+        session = Mock()
+        session.client.return_value = client
+        with Stubber(client) as stub, patch("quicksight_migration.aws.boto3.Session", return_value=session):
+            stub.add_response("get_caller_identity", {"Account": SOURCE}, {})
+            with self.assertRaisesRegex(MigrationError, f"do not belong to account {TARGET}"):
+                connect(Environment(TARGET, REGION))
+
+    def test_successful_job_with_stale_target_manifest_fails_readback(self):
+        client = aws_client("quicksight")
+        with Stubber(client) as stub:
+            add_readback(stub, bucket=DEV)
+            with self.assertRaisesRegex(MigrationError, f"expected s3://{PROD}/.*found s3://{DEV}/"):
+                verify_bindings(client, Environment(TARGET, REGION), self.plan()["expected_bindings"])
+            stub.assert_no_pending_responses()
+
+    def test_target_dashboard_bound_to_source_account_fails_readback(self):
+        client = aws_client("quicksight")
+        with Stubber(client) as stub:
+            add_readback(stub, dataset_account=SOURCE)
+            with self.assertRaisesRegex(MigrationError, "dataset ARN does not belong"):
+                verify_bindings(client, Environment(TARGET, REGION), self.plan()["expected_bindings"])
+
+    def test_staged_bundle_uses_owner_and_sha256_and_reuses_matching_content(self):
+        self.config["staging_bucket"] = "target-stage"
+        self.write_config()
+        plan = self.plan()
+        client = aws_client("s3")
+        session = Mock()
+        session.client.return_value = client
+        size = self.bundle.stat().st_size
+        key = f"qs-migrate/{plan['bundle_sha256']}.qs"
+        checksum = base64.b64encode(hashlib.sha256(self.bundle.read_bytes()).digest()).decode()
+        request = {"Bucket": "target-stage", "Key": key, "ExpectedBucketOwner": TARGET}
+        put = {
+            **request, "Body": ANY, "ContentLength": size, "IfNoneMatch": "*",
+            "ChecksumSHA256": checksum, "ContentType": "application/zip",
+        }
+        with Stubber(client) as stub, patch("quicksight_migration.aws.BODY_LIMIT", 1):
+            stub.add_response("put_object", {}, put)
+            stub.add_client_error("put_object", service_error_code="PreconditionFailed", expected_params=put)
+            stub.add_response("head_object", {"ContentLength": size, "ChecksumSHA256": checksum},
+                              {**request, "ChecksumMode": "ENABLED"})
+            for _ in range(2):
+                self.assertEqual(import_source(self.bundle, plan, session, Environment(TARGET, REGION)),
+                                 {"S3Uri": f"s3://target-stage/{key}"})
+            stub.assert_no_pending_responses()
+
+    def test_large_bundle_without_staging_is_rejected(self):
+        with patch("quicksight_migration.aws.BODY_LIMIT", 1):
+            with self.assertRaisesRegex(MigrationError, "require a target-account staging_bucket"):
+                import_source(self.bundle, self.plan(), Mock(), Environment(TARGET, REGION))
+
+    def test_planner_rejects_large_bundle_without_staging(self):
+        with patch("quicksight_migration.model.BODY_LIMIT", 1):
+            with self.assertRaisesRegex(MigrationError, "require a target-account staging_bucket"):
+                self.plan()
+
+    def test_successful_import_is_rejected_if_published_binding_is_wrong(self):
+        plan = self.plan()
+        req = {"AwsAccountId": TARGET, "AssetBundleImportJobId": "qsm-" + plan["plan_id"]}
+        client = aws_client("quicksight")
+        session = Mock()
+        session.client.return_value = client
+        with Stubber(client) as stub, patch("quicksight_migration.aws.connect", return_value=session):
+            stub.add_response("describe_asset_bundle_import_job", {"JobStatus": "SUCCESSFUL"}, req)
+            stub.add_response("describe_asset_bundle_import_job", {"JobStatus": "SUCCESSFUL"}, req)
+            add_readback(stub, bucket=DEV)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(MigrationError, "verification failed"):
+                    apply_plan(self.bundle, plan, 1, 1)
+            stub.assert_no_pending_responses()
+
+    def test_plan_refuses_to_overwrite_output(self):
+        self.plan_path.write_text("review in progress", encoding="utf-8")
+        code, _, errors = self.run_cli(
+            "plan", "--config", self.config_path, "--bundle", self.bundle, "--output", self.plan_path
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("exists", errors.lower())
+        self.assertEqual(self.plan_path.read_text(), "review in progress")

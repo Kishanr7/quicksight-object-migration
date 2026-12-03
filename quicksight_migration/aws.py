@@ -1,0 +1,244 @@
+"""Execute QuickSight asset bundle jobs and verify published bindings."""
+
+import base64
+import hashlib
+import os
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+from qs_preflight import load_bundle
+
+from .model import (
+    BODY_LIMIT, STAGED_LIMIT, Environment, MigrationError, bundle_digest, dataset_links, resource_id, walk_paths,
+)
+
+
+ACTIVE = {"QUEUED_FOR_IMMEDIATE_EXECUTION", "IN_PROGRESS", "FAILED_ROLLBACK_IN_PROGRESS"}
+MAX_PLAN_AGE = 13 * 24 * 60 * 60
+
+
+def connect(environment):
+    session = boto3.Session(profile_name=environment.profile, region_name=environment.region)
+    sts = session.client("sts")
+    if sts.get_caller_identity()["Account"] != environment.account_id:
+        raise MigrationError(f"AWS credentials do not belong to account {environment.account_id}")
+    return session
+
+
+def quicksight(session):
+    # Reconcile writes with Describe rather than blindly retrying Start.
+    return session.client("quicksight", config=Config(retries={"total_max_attempts": 1}))
+
+
+def wait_for_job(describe, job_id, timeout, interval):
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            response = describe()
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] not in {
+                "ResourceNotFoundException", "ThrottlingException", "TooManyRequestsException",
+                "InternalFailureException",
+            }:
+                raise
+        else:
+            status = response.get("JobStatus")
+            if status == "SUCCESSFUL":
+                return response
+            if status not in ACTIVE:
+                kinds = sorted({entry.get("Type", "unspecified") for entry in response.get("Errors", [])})
+                detail = f" ({', '.join(kinds)})" if kinds else ""
+                raise MigrationError(f"job {job_id} ended with {status}{detail}")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise MigrationError(f"timed out waiting for job {job_id}")
+        time.sleep(min(interval, remaining))
+
+
+def download_bundle(url, output):
+    if not isinstance(url, str) or urllib.parse.urlsplit(url).scheme != "https":
+        raise MigrationError("AWS did not return an HTTPS bundle download URL")
+    if output.exists():
+        raise MigrationError(f"output already exists: {output}")
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        candidate = Path(directory) / "export.qs"
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response, candidate.open("wb") as stream:
+                total = 0
+                for chunk in iter(lambda: response.read(1024 * 1024), b""):
+                    total += len(chunk)
+                    if total > STAGED_LIMIT:
+                        raise MigrationError("export exceeds the 1 GiB import limit")
+                    stream.write(chunk)
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise MigrationError("bundle download failed; resume the export to refresh the URL") from exc
+        load_bundle(candidate)
+        os.link(candidate, output)
+
+
+def export_bundle(config, output, timeout, interval, job_id=None):
+    if output.exists():
+        raise MigrationError(f"output already exists: {output}")
+    source = Environment.parse(config["source"], "source")
+    session = connect(source)
+    client = quicksight(session)
+    partition = session.get_partition_for_region(source.region)
+    arns = [
+        f"arn:{partition}:quicksight:{source.region}:{source.account_id}:dashboard/{dashboard_id}"
+        for dashboard_id in config["dashboard_ids"]
+    ]
+    if job_id is None:
+        job_id = "qsm-export-" + uuid.uuid4().hex
+        print(f"Export job {job_id}", flush=True)
+        client.start_asset_bundle_export_job(
+            AwsAccountId=source.account_id,
+            AssetBundleExportJobId=job_id,
+            ResourceArns=arns,
+            IncludeAllDependencies=True,
+            IncludePermissions=False,
+            ExportFormat="QUICKSIGHT_JSON",
+        )
+    result = wait_for_job(
+        lambda: client.describe_asset_bundle_export_job(
+            AwsAccountId=source.account_id, AssetBundleExportJobId=job_id
+        ),
+        job_id, timeout, interval,
+    )
+    if (set(result.get("ResourceArns", ())) != set(arns)
+            or result.get("IncludeAllDependencies") is not True
+            or result.get("IncludePermissions", False)
+            or result.get("ExportFormat") != "QUICKSIGHT_JSON"):
+        raise MigrationError(f"export job {job_id} does not match the requested dashboard export")
+    download_bundle(result.get("DownloadUrl"), output)
+
+
+def import_source(bundle, plan, session, target):
+    size = bundle.stat().st_size
+    if not size or size > STAGED_LIMIT:
+        raise MigrationError("bundle size falls outside the AWS import limits")
+    if size <= BODY_LIMIT:
+        body = bundle.read_bytes()
+        if len(body) > BODY_LIMIT or hashlib.sha256(body).hexdigest() != plan["bundle_sha256"]:
+            raise MigrationError("bundle changed after planning")
+        return {"Body": body}
+    bucket = plan.get("staging_bucket")
+    if not bucket:
+        raise MigrationError("bundles over 20 MiB require a target-account staging_bucket")
+    key = f"qs-migrate/{plan['bundle_sha256']}.qs"
+    checksum = base64.b64encode(bytes.fromhex(plan["bundle_sha256"])).decode("ascii")
+    s3 = session.client("s3")
+    request = {"Bucket": bucket, "Key": key, "ExpectedBucketOwner": target.account_id}
+    try:
+        with bundle.open("rb") as stream:
+            s3.put_object(
+                **request, Body=stream, ContentLength=size, IfNoneMatch="*",
+                ChecksumSHA256=checksum, ContentType="application/zip",
+            )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] not in {"PreconditionFailed", "412"}:
+            raise
+        head = s3.head_object(**request, ChecksumMode="ENABLED")
+        if head.get("ChecksumSHA256") != checksum or head.get("ContentLength") != size:
+            raise MigrationError("existing staged bundle does not match the plan") from exc
+    return {"S3Uri": f"s3://{bucket}/{key}"}
+
+
+def apply_plan(bundle, plan, timeout, interval):
+    age = time.time() - plan["created_at"]
+    if not -60 <= age < MAX_PLAN_AGE:
+        raise MigrationError("plan timestamp is outside the safe import window; generate a fresh plan")
+    if bundle_digest(bundle) != plan["bundle_sha256"]:
+        raise MigrationError("bundle changed after planning")
+    target = Environment.parse(plan["target"], "target")
+    session = connect(target)
+    client = quicksight(session)
+    job_id = "qsm-" + plan["plan_id"]
+    request = {"AwsAccountId": target.account_id, "AssetBundleImportJobId": job_id}
+    print(f"Import job {job_id} in {target.account_id}/{target.region}", flush=True)
+    try:
+        client.describe_asset_bundle_import_job(**request)
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+            raise
+        try:
+            overrides = {"OverridePermissions": plan["override_permissions"]} if "override_permissions" in plan else {}
+            client.start_asset_bundle_import_job(
+                **request, AssetBundleImportSource=import_source(bundle, plan, session, target),
+                OverrideParameters=plan["override_parameters"], FailureAction="ROLLBACK", **overrides,
+            )
+        except ClientError as start_error:
+            if start_error.response["Error"]["Code"] not in {"ResourceExistsException", "ConflictException"}:
+                raise
+    wait_for_job(lambda: client.describe_asset_bundle_import_job(**request), job_id, timeout, interval)
+    return verify_bindings(client, target, plan["expected_bindings"])
+
+
+def verify_bindings(client, target, expected):
+    account = {"AwsAccountId": target.account_id}
+    datasets = {}
+    sources = {}
+    failures = []
+    checked = 0
+
+    def links(dataset_id):
+        if dataset_id not in datasets:
+            data = client.describe_data_set(**account, DataSetId=dataset_id)["DataSet"]
+            if resource_id(data["Arn"], "dataset", target) != dataset_id:
+                raise MigrationError(f"AWS returned an unexpected dataset for {dataset_id}")
+            datasets[dataset_id] = dataset_links(data, target, live=True)
+        return datasets[dataset_id]
+
+    for dashboard_id, bindings in sorted(expected.items()):
+        dashboard = client.describe_dashboard(**account, DashboardId=dashboard_id)["Dashboard"]
+        if resource_id(dashboard["Arn"], "dashboard", target) != dashboard_id:
+            raise MigrationError(f"AWS returned an unexpected dashboard for {dashboard_id}")
+        version = dashboard["Version"]
+        if version.get("Errors") or version.get("Status") not in {"CREATION_SUCCESSFUL", "UPDATE_SUCCESSFUL"}:
+            failures.append(f"dashboard {dashboard_id}: published version is not healthy")
+            continue
+        actual_paths = set(walk_paths(
+            [resource_id(arn, "dataset", target) for arn in version["DataSetArns"]], links
+        ))
+        expected_paths = {tuple(binding["path"]): binding["manifest"] for binding in bindings}
+        for path in sorted(actual_paths - expected_paths.keys()):
+            failures.append(f"dashboard {dashboard_id}: unexpected binding {' -> '.join(path)}")
+        for path, manifest in sorted(expected_paths.items()):
+            label = f"dashboard {dashboard_id} -> {' -> '.join(path)}"
+            if path not in actual_paths:
+                failures.append(f"{label}: planned binding is missing")
+                continue
+            source_id = path[-1]
+            if source_id not in sources:
+                data = client.describe_data_source(**account, DataSourceId=source_id)["DataSource"]
+                if resource_id(data["Arn"], "datasource", target) != source_id:
+                    raise MigrationError(f"AWS returned an unexpected data source for {source_id}")
+                if data.get("Status") not in {"CREATION_SUCCESSFUL", "UPDATE_SUCCESSFUL"}:
+                    raise MigrationError(f"data source {source_id} is not healthy")
+                location = data.get("DataSourceParameters", {}).get("S3Parameters", {}).get("ManifestFileLocation")
+                sources[source_id] = (
+                    f"s3://{location['Bucket']}/{location['Key']}"
+                    if data.get("Type") == "S3" and location and location.get("Bucket") and location.get("Key")
+                    else None
+                )
+            actual = sources[source_id]
+            if actual != manifest:
+                failures.append(f"{label}: expected {manifest}, found {actual or 'no S3 manifest'}")
+            else:
+                checked += 1
+    if failures or not checked:
+        raise MigrationError("verification failed: " + "; ".join(failures or ["no checked bindings"]))
+    return checked
+
+
+def verify_plan(plan):
+    target = Environment.parse(plan["target"], "target")
+    return verify_bindings(quicksight(connect(target)), target, plan["expected_bindings"])

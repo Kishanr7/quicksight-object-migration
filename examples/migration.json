@@ -1,0 +1,9 @@
+{
+  "source": {"profile": "quicksight-dev", "account_id": "111122223333", "region": "us-east-1"},
+  "target": {"profile": "quicksight-prod", "account_id": "444455556666", "region": "us-east-1"},
+  "dashboard_ids": ["operations"],
+  "bindings": {
+    "sales": {"manifest": "s3://prod-reporting/manifests/sales.json"},
+    "returns": {"manifest": "s3://prod-reporting/manifests/returns.json"}
+  }
+}
