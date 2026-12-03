@@ -8,7 +8,7 @@ from zipfile import BadZipFile
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .aws import apply_plan, export_bundle, verify_plan
+from .aws import apply_plan, export_bundle, private_opener, verify_plan
 from .model import build_plan, config_from, identifier, load_plan
 
 
@@ -53,11 +53,12 @@ def main(argv=None):
             print(f"Exported {args.output}")
         elif args.command == "plan":
             plan = build_plan(args.bundle, config_from(args.config))
-            with args.output.open("x", encoding="utf-8") as stream:
+            with open(args.output, "x", encoding="utf-8", opener=private_opener) as stream:
                 json.dump(plan, stream, indent=2, sort_keys=True)
                 stream.write("\n")
             target = plan["target"]
             print(f"Plan {plan['plan_id']} for {target['account_id']}/{target['region']}: {args.output}")
+            print(f"Bundle contains {len(plan['planned_assets'])} asset file(s).")
             for dashboard, bindings in sorted(plan["expected_bindings"].items()):
                 for binding in bindings:
                     print(f"  {dashboard} -> {' -> '.join(binding['path'])}: {binding['manifest']}")

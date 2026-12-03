@@ -1,0 +1,519 @@
+"""Run the installed console command over TLS against isolated AWS-shaped endpoints."""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import shutil
+import ssl
+import stat
+import subprocess
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+from zipfile import ZipFile
+
+from test_migration import DEV, KEY, PROD, REGION, SOURCE, TARGET, arn, fixture_assets
+
+
+SOURCE_KEY = "QSLOCALTESTSOURCE"
+TARGET_KEY = "QSLOCALTESTTARGET"
+STAGING_BUCKET = "destination-staging"
+
+
+def openssl_path():
+    command = shutil.which("openssl")
+    if not command and os.name == "nt" and shutil.which("git"):
+        candidate = Path(shutil.which("git")).resolve().parents[1] / "usr" / "bin" / "openssl.exe"
+        if candidate.is_file():
+            command = str(candidate)
+    if not command:
+        raise RuntimeError("TLS integration tests require OpenSSL")
+    return command
+
+
+class Sandbox(ThreadingHTTPServer):
+    def __init__(self, certificate, key):
+        super().__init__(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(certificate, key)
+        self.socket = context.wrap_socket(self.socket, server_side=True)
+        self.endpoint = f"https://127.0.0.1:{self.server_port}"
+        self.bundle = b""
+        self.exports = {}
+        self.imports = {}
+        self.objects = {}
+        self.operations = []
+        self.outcomes = ["SUCCESSFUL"]
+        self.import_error = None
+        self.lost_start_response = False
+        self.drift = None
+        self.download_error = False
+        self.download_redirect = None
+
+    def calls(self, name):
+        return [payload for operation, payload in self.operations if operation == name]
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+    def respond(self, body, status=200, headers=None):
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+            headers = {"Content-Type": "application/json", **(headers or {})}
+        self.send_response(status)
+        for key, value in (headers or {}).items():
+            self.send_header(key, str(value))
+        if self.command != "HEAD":
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def error(self, kind, status):
+        self.respond({"Message": kind}, status, {"x-amzn-errortype": kind})
+
+    def read_body(self):
+        return self.rfile.read(int(self.headers.get("Content-Length", "0")))
+
+    def identity(self):
+        match = re.search(r"Credential=([^/]+)/", self.headers.get("Authorization", ""))
+        if match:
+            return {SOURCE_KEY: SOURCE, TARGET_KEY: TARGET}.get(match[1])
+
+    def do_POST(self):
+        path = urlsplit(self.path).path
+        account = self.identity()
+        if path == "/" and account:
+            if b"Action=GetCallerIdentity" not in self.read_body():
+                return self.error("InvalidAction", 400)
+            self.server.operations.append(("identity", account))
+            return self.respond((
+                '<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+                "<GetCallerIdentityResult>"
+                f"<Account>{account}</Account><Arn>arn:aws:iam::{account}:user/test</Arn>"
+                "<UserId>TEST</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>"
+            ).encode(), headers={"Content-Type": "text/xml"})
+        payload = json.loads(self.read_body())
+        if path == f"/accounts/{SOURCE}/asset-bundle-export-jobs/export" and account == SOURCE:
+            self.server.operations.append(("export", payload))
+            self.server.exports[payload["AssetBundleExportJobId"]] = payload
+            return self.respond({})
+        if path == f"/accounts/{TARGET}/asset-bundle-import-jobs/import" and account == TARGET:
+            self.server.operations.append(("import", payload))
+            if self.server.import_error:
+                return self.error(*self.server.import_error)
+            source = payload["AssetBundleImportSource"]
+            body = base64.b64decode(source["Body"]) if "Body" in source else self.server.objects[
+                urlsplit(source["S3Uri"]).path.lstrip("/")
+            ]
+            if body != self.server.bundle or payload["FailureAction"] != "ROLLBACK":
+                return self.error("InvalidParameterValueException", 400)
+            self.server.imports[payload["AssetBundleImportJobId"]] = payload
+            if self.server.lost_start_response:
+                return self.error("InternalFailureException", 500)
+            return self.respond({})
+        return self.error("AccessDeniedException", 403)
+
+    def do_PUT(self):
+        path = urlsplit(self.path).path
+        if self.identity() != TARGET or not path.startswith(f"/{STAGING_BUCKET}/qs-migrate/"):
+            return self.error("AccessDenied", 403)
+        if self.headers.get("x-amz-expected-bucket-owner") != TARGET or self.headers.get("If-None-Match") != "*":
+            return self.error("InvalidRequest", 400)
+        key = path.removeprefix(f"/{STAGING_BUCKET}/")
+        self.server.operations.append(("stage", key))
+        body = self.read_body()
+        if key in self.server.objects:
+            return self.respond(
+                b"<Error><Code>PreconditionFailed</Code><Message>exists</Message></Error>", 412
+            )
+        expected = base64.b64encode(hashlib.sha256(body).digest()).decode()
+        if self.headers.get("x-amz-checksum-sha256") != expected:
+            return self.error("BadDigest", 400)
+        self.server.objects[key] = body
+        return self.respond(b"")
+
+    def do_HEAD(self):
+        key = urlsplit(self.path).path.removeprefix(f"/{STAGING_BUCKET}/")
+        if self.identity() != TARGET or key not in self.server.objects:
+            return self.respond(b"", 404)
+        self.server.operations.append(("stage-head", key))
+        body = self.server.objects[key]
+        self.respond(b"", headers={
+            "Content-Length": len(body),
+            "x-amz-checksum-sha256": base64.b64encode(hashlib.sha256(body).digest()).decode(),
+        })
+
+    def do_GET(self):
+        path = urlsplit(self.path).path
+        account = self.identity()
+        if path == "/download.qs":
+            self.server.operations.append(("download", None))
+            if self.server.download_error:
+                return self.error("ExpiredToken", 403)
+            if self.server.download_redirect:
+                return self.respond(b"", 302, {"Location": self.server.download_redirect})
+            return self.respond(self.server.bundle, headers={"Content-Type": "application/zip"})
+        if path.startswith(f"/accounts/{SOURCE}/asset-bundle-export-jobs/") and account == SOURCE:
+            job = self.server.exports.get(path.rsplit("/", 1)[-1])
+            if job is None:
+                return self.error("ResourceNotFoundException", 404)
+            return self.respond({**job, "JobStatus": "SUCCESSFUL", "DownloadUrl": self.server.endpoint + "/download.qs"})
+        if not path.startswith(f"/accounts/{TARGET}/") or account != TARGET:
+            return self.error("AccessDeniedException", 403)
+        resource, _, asset_id = path.removeprefix(f"/accounts/{TARGET}/").partition("/")
+        if resource == "asset-bundle-import-jobs":
+            if asset_id not in self.server.imports:
+                return self.error("ResourceNotFoundException", 404)
+            status = self.server.outcomes[0]
+            if len(self.server.outcomes) > 1:
+                self.server.outcomes.pop(0)
+            return self.respond({"JobStatus": status})
+        if not self.server.imports:
+            return self.error("ResourceNotFoundException", 404)
+        latest = next(reversed(self.server.imports.values()))["OverrideParameters"]
+        prefix = latest.get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources", "")
+        self.server.operations.append((resource, asset_id))
+        if resource == "dashboards":
+            dataset_account = SOURCE if self.server.drift == "foreign" else TARGET
+            version = {
+                "Status": "UPDATE_FAILED" if self.server.drift == "dashboard" else "UPDATE_SUCCESSFUL",
+                "DataSetArns": [arn("dataset", prefix + "sales", dataset_account)],
+            }
+            return self.respond({"Dashboard": {"Arn": arn("dashboard", asset_id, TARGET), "Version": version}})
+        if resource == "data-sets":
+            data = {"Arn": arn("dataset", asset_id, TARGET)}
+            if asset_id == prefix + "sales":
+                data["LogicalTableMap"] = {"child": {"Source": {"DataSetArn": arn("dataset", prefix + "base", TARGET)}}}
+            elif self.server.drift != "missing-path":
+                data["PhysicalTableMap"] = {"csv": {"S3Source": {
+                    "DataSourceArn": arn("datasource", prefix + "sales", TARGET)
+                }}}
+            return self.respond({"DataSet": data})
+        if resource == "data-sources":
+            location = latest["DataSources"][0]["DataSourceParameters"]["S3Parameters"]["ManifestFileLocation"].copy()
+            if self.server.drift == "manifest":
+                location["Bucket"] = DEV
+            return self.respond({"DataSource": {
+                "Arn": arn("datasource", asset_id, TARGET), "Type": "S3",
+                "Status": "UPDATE_FAILED" if self.server.drift == "source" else "UPDATE_SUCCESSFUL",
+                "DataSourceParameters": {"S3Parameters": {"ManifestFileLocation": location}},
+            }})
+        return self.error("ResourceNotFoundException", 404)
+
+
+class WireTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        shared = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(shared.cleanup)
+        cls.certificate = Path(shared.name) / "localhost.pem"
+        cls.key = Path(shared.name) / "localhost.key"
+        subprocess.run([
+            openssl_path(), "req", "-x509", "-nodes", "-days", "2", "-newkey", "rsa:2048",
+            "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+            "-keyout", str(cls.key), "-out", str(cls.certificate),
+        ], check=True, capture_output=True, timeout=20)
+        cls.executable = shutil.which("qs-migrate")
+        if cls.executable is None:
+            raise RuntimeError("install the package to run console integration tests")
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.bundle = self.root / "assets.qs"
+        self.plan = self.root / "promotion.plan.json"
+        self.config = self.root / "config.json"
+        credentials = self.root / "credentials"
+        credentials.write_text(
+            f"[test-source]\naws_access_key_id={SOURCE_KEY}\naws_secret_access_key=local-source-secret\n"
+            f"[test-target]\naws_access_key_id={TARGET_KEY}\naws_secret_access_key=local-target-secret\n",
+            encoding="ascii",
+        )
+        aws_config = self.root / "aws-config"
+        aws_config.write_text("", encoding="ascii")
+        self.settings = {
+            "source": {"account_id": SOURCE, "region": REGION, "profile": "test-source"},
+            "target": {"account_id": TARGET, "region": REGION, "profile": "test-target"},
+            "dashboard_ids": ["operations"],
+            "bindings": {"sales": {"manifest": f"s3://{PROD}/{KEY}"}},
+        }
+        self.server = Sandbox(self.certificate, self.key)
+        self.addCleanup(self.server.server_close)
+        thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(self.server.shutdown)
+        self.env = {
+            key: value for key, value in os.environ.items()
+            if not key.upper().startswith("AWS_") and not key.lower().endswith("_proxy")
+        }
+        self.env.update({
+            "AWS_CONFIG_FILE": str(aws_config),
+            "AWS_SHARED_CREDENTIALS_FILE": str(credentials),
+            "AWS_ENDPOINT_URL": self.server.endpoint,
+            "AWS_CA_BUNDLE": str(self.certificate),
+            "AWS_EC2_METADATA_DISABLED": "true",
+            "SSL_CERT_FILE": str(self.certificate),
+            "NO_PROXY": "127.0.0.1",
+        })
+
+    def prepare(self, *, assets=None):
+        self.config.write_text(json.dumps(self.settings), encoding="utf-8")
+        fixture = self.root / "fixture.qs"
+        with ZipFile(fixture, "w") as archive:
+            for path, value in (assets or fixture_assets()).items():
+                archive.writestr(path + ".json", json.dumps(value))
+        self.server.bundle = fixture.read_bytes()
+
+    def run_cli(self, verb, *args, fail=None):
+        result = subprocess.run(
+            [self.executable, verb, *(str(arg) for arg in args)], cwd=self.root, env=self.env,
+            capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, int(fail is not None), result.stdout + result.stderr)
+        if fail:
+            self.assertIn(fail, result.stderr)
+        return result
+
+    def export(self, *args, fail=None):
+        return self.run_cli("export", "--config", self.config, "--output", self.bundle,
+                            "--timeout", 3, "--poll-interval", 1, *args, fail=fail)
+
+    def plan_bundle(self, fail=None):
+        return self.run_cli("plan", "--config", self.config, "--bundle", self.bundle,
+                            "--output", self.plan, fail=fail)
+
+    def apply(self, *args, fail=None):
+        return self.run_cli("apply", "--plan", self.plan, "--bundle", self.bundle,
+                            "--timeout", 3, "--poll-interval", 1, *args, fail=fail)
+
+    def generate_plan(self):
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle()
+
+    def test_complete_promotion_with_two_profiles_over_tls(self):
+        self.settings["prefix"] = "prod-"
+        self.settings["bindings"]["sales"]["role_arn"] = f"arn:aws:iam::{TARGET}:role/quick-access"
+        self.settings["bindings"]["sales"]["secret_arn"] = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:fixture"
+        self.prepare()
+        self.export()
+        self.assertEqual(self.bundle.read_bytes(), self.server.bundle)
+        self.plan_bundle()
+        self.assertEqual(self.server.calls("identity"), [SOURCE])
+        self.server.outcomes = ["IN_PROGRESS", "SUCCESSFUL"]
+        self.assertIn("Verified 1", self.apply().stdout)
+        self.assertIn("Verified 1", self.run_cli("verify", "--plan", self.plan).stdout)
+        self.assertIn("Verified 1", self.apply().stdout)
+        self.assertEqual(len(self.server.calls("import")), 1)
+        request, = self.server.calls("import")
+        self.assertEqual(request["OverrideParameters"]["DataSources"][0]["DataSourceId"], "prod-sales")
+        self.assertEqual(request["OverrideParameters"]["DataSources"][0]["Credentials"]["SecretArn"],
+                         self.settings["bindings"]["sales"]["secret_arn"])
+        self.assertEqual(self.server.calls("dashboards"), ["prod-operations"] * 3)
+
+    def test_expired_download_can_resume_without_reexporting(self):
+        self.prepare()
+        self.server.download_error = True
+        self.export(fail="resume the export")
+        self.assertFalse(self.bundle.exists())
+        self.server.download_error = False
+        job, = self.server.exports
+        self.export("--resume-job", job)
+        self.assertEqual(len(self.server.calls("export")), 1)
+        self.assertEqual(self.bundle.read_bytes(), self.server.bundle)
+
+    def test_resume_rejects_different_export_configuration(self):
+        self.prepare()
+        self.server.download_error = True
+        self.export(fail="resume the export")
+        job, = self.server.exports
+        self.server.download_error = False
+        self.settings["dashboard_ids"] = ["other"]
+        self.prepare()
+        self.export("--resume-job", job, fail="does not match")
+        self.assertEqual(len(self.server.calls("download")), 1)
+
+    def test_invalid_export_is_never_published_locally(self):
+        self.prepare()
+        self.server.bundle = b"not a QuickSight archive"
+        self.export(fail="File is not a zip file")
+        self.assertFalse(self.bundle.exists())
+
+    def test_failed_and_rolled_back_jobs_never_verify(self):
+        self.prepare()
+        self.generate_plan()
+        self.server.outcomes = ["FAILED_ROLLBACK_IN_PROGRESS", "FAILED_ROLLBACK_COMPLETED"]
+        self.apply(fail="FAILED_ROLLBACK_COMPLETED")
+        self.assertFalse(self.server.calls("dashboards"))
+        self.assertEqual(len(self.server.calls("import")), 1)
+
+    def test_timeout_then_resume_never_starts_a_second_job(self):
+        self.prepare()
+        self.generate_plan()
+        self.server.outcomes = ["IN_PROGRESS"]
+        self.apply("--timeout", 1, fail="timed out waiting for job")
+        self.server.outcomes = ["SUCCESSFUL"]
+        self.assertIn("Verified 1", self.apply().stdout)
+        self.assertEqual(len(self.server.calls("import")), 1)
+
+    def test_aws_access_denied_never_verifies(self):
+        self.prepare()
+        self.generate_plan()
+        self.server.import_error = ("AccessDeniedException", 403)
+        self.apply(fail="AccessDeniedException")
+        self.assertFalse(self.server.calls("dashboards"))
+
+    def test_wrong_target_profile_never_reaches_quicksight(self):
+        self.settings["target"]["profile"] = "test-source"
+        self.prepare()
+        self.generate_plan()
+        self.apply(fail=f"credentials do not belong to account {TARGET}")
+        self.assertFalse(self.server.calls("import"))
+        self.assertEqual(self.server.calls("identity"), [SOURCE])
+
+    def test_modified_bundle_is_rejected_before_any_network_call(self):
+        self.prepare()
+        self.generate_plan()
+        self.bundle.write_bytes(self.bundle.read_bytes() + b"changed")
+        self.apply(fail="bundle changed after planning")
+        self.assertFalse(self.server.operations)
+
+    def test_successful_import_with_wrong_manifest_fails(self):
+        self.prepare()
+        self.generate_plan()
+        self.server.drift = "manifest"
+        self.apply(fail=f"found s3://{DEV}/{KEY}")
+        self.assertEqual(len(self.server.calls("import")), 1)
+
+    def test_verify_rejects_four_kinds_of_live_drift(self):
+        self.prepare()
+        self.generate_plan()
+        self.apply()
+        for drift, message in [
+            ("foreign", "dataset ARN does not belong"),
+            ("dashboard", "published version is not healthy"),
+            ("missing-path", "planned binding is missing"),
+            ("source", "data source sales is not healthy"),
+        ]:
+            with self.subTest(drift=drift):
+                self.server.drift = drift
+                self.run_cli("verify", "--plan", self.plan, fail=message)
+        self.assertEqual(len(self.server.calls("import")), 1)
+
+    def test_large_bundle_uses_real_s3_sdk_upload_and_checksum(self):
+        self.settings["staging_bucket"] = STAGING_BUCKET
+        assets = fixture_assets()
+        assets["dataset/base"]["description"] = "x" * (20 * 1024 * 1024)
+        self.prepare(assets=assets)
+        self.generate_plan()
+        self.assertIn("Verified 1", self.apply().stdout)
+        key, = self.server.calls("stage")
+        self.assertEqual(self.server.objects[key], self.server.bundle)
+        request, = self.server.calls("import")
+        self.assertEqual(request["AssetBundleImportSource"], {"S3Uri": f"s3://{STAGING_BUCKET}/{key}"})
+
+    def test_ambiguous_start_response_is_reconciled_without_restarting(self):
+        self.prepare()
+        self.generate_plan()
+        self.server.lost_start_response = True
+        self.apply(fail="InternalFailureException")
+        self.assertIn("Verified 1", self.apply().stdout)
+        self.assertEqual(len(self.server.calls("import")), 1)
+
+    def test_modified_plan_is_rejected_before_network_calls(self):
+        self.prepare()
+        self.generate_plan()
+        plan = json.loads(self.plan.read_text(encoding="utf-8"))
+        plan["target"]["account_id"] = SOURCE
+        self.plan.write_text(json.dumps(plan), encoding="utf-8")
+        self.apply(fail="changed after creation")
+        self.assertFalse(self.server.operations)
+
+    def test_missing_profile_never_contacts_the_server(self):
+        self.settings["target"]["profile"] = "unconfigured"
+        self.prepare()
+        self.generate_plan()
+        self.apply(fail="unconfigured")
+        self.assertFalse(self.server.operations)
+
+    def test_distinct_plans_reuse_the_same_staged_artifact_safely(self):
+        self.settings["staging_bucket"] = STAGING_BUCKET
+        assets = fixture_assets()
+        assets["dataset/base"]["description"] = "x" * (20 * 1024 * 1024)
+        self.prepare(assets=assets)
+        self.generate_plan()
+        self.apply()
+        first = json.loads(self.plan.read_text(encoding="utf-8"))["plan_id"]
+        self.plan.unlink()
+        self.plan_bundle()
+        second = json.loads(self.plan.read_text(encoding="utf-8"))["plan_id"]
+        self.assertNotEqual(first, second)
+        self.apply()
+        self.assertEqual(len(self.server.objects), 1)
+        self.assertEqual(len(self.server.calls("stage-head")), 1)
+        self.assertEqual(len(self.server.calls("import")), 2)
+
+    def test_staged_object_with_wrong_checksum_never_reaches_import(self):
+        self.settings["staging_bucket"] = STAGING_BUCKET
+        assets = fixture_assets()
+        assets["dataset/base"]["description"] = "x" * (20 * 1024 * 1024)
+        self.prepare(assets=assets)
+        self.generate_plan()
+        digest = hashlib.sha256(self.server.bundle).hexdigest()
+        self.server.objects[f"qs-migrate/{digest}.qs"] = b"x" + self.server.bundle[1:]
+        self.apply(fail="existing staged bundle does not match the plan")
+        self.assertFalse(self.server.calls("import"))
+
+    def test_plan_rejects_source_permissions_before_any_network_call(self):
+        assets = fixture_assets()
+        assets["dashboard/operations"]["permissions"] = [{"principal": "source-group"}]
+        self.prepare(assets=assets)
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle(fail="includes source permissions")
+        self.assertFalse(self.plan.exists())
+        self.assertFalse(self.server.operations)
+
+    def test_plain_http_aws_endpoint_is_rejected_before_credentials_are_sent(self):
+        self.env["AWS_ENDPOINT_URL_STS"] = self.server.endpoint.replace("https:", "http:")
+        self.prepare()
+        self.export(fail="sts must use an HTTPS endpoint")
+        self.assertFalse(self.server.operations)
+
+    def test_https_to_http_download_redirect_is_blocked(self):
+        self.server.download_redirect = self.server.endpoint.replace("https:", "http:") + "/downgrade"
+        self.prepare()
+        self.export(fail="refused a redirect to a non-HTTPS endpoint")
+        self.assertEqual(len(self.server.calls("download")), 1)
+        self.assertFalse(self.bundle.exists())
+
+    def test_untrusted_download_certificate_is_rejected(self):
+        del self.env["SSL_CERT_FILE"]
+        self.prepare()
+        self.export(fail="bundle download failed")
+        self.assertEqual(len(self.server.calls("export")), 1)
+        self.assertFalse(self.bundle.exists())
+
+    def test_untrusted_aws_certificate_is_rejected(self):
+        del self.env["AWS_CA_BUNDLE"]
+        self.prepare()
+        self.export(fail="CERTIFICATE_VERIFY_FAILED")
+        self.assertFalse(self.server.operations)
+
+    @unittest.skipIf(os.name == "nt", "Windows uses inherited ACLs")
+    def test_export_and_plan_files_are_private_on_posix(self):
+        self.prepare()
+        self.export()
+        self.plan_bundle()
+        for path in (self.bundle, self.plan):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
