@@ -1,4 +1,4 @@
-"""Export, plan, apply and verify a QuickSight dashboard promotion."""
+"""Export, plan, sign, apply and verify a QuickSight dashboard promotion."""
 
 import argparse
 import json
@@ -8,7 +8,8 @@ from zipfile import BadZipFile
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .aws import apply_plan, export_bundle, private_opener, verify_plan
+from .approval import read_approval
+from .aws import apply_plan, export_bundle, private_opener, sign_plan, verify_plan
 from .model import build_plan, config_from, identifier, load_plan
 
 
@@ -33,9 +34,18 @@ def parser():
     plan.add_argument("--config", required=True, type=Path)
     plan.add_argument("--bundle", required=True, type=Path)
     plan.add_argument("--output", required=True, type=Path)
+    sign = commands.add_parser("sign", help="approve the reviewed plan with an AWS KMS ML-DSA key")
+    sign.add_argument("--plan", required=True, type=Path)
+    sign.add_argument("--bundle", required=True, type=Path)
+    sign.add_argument("--key-arn", required=True, help="full KMS signing key ARN")
+    sign.add_argument("--signer-profile", required=True, help="AWS profile for the approval role")
+    sign.add_argument("--valid-for", type=positive_seconds, default=3600, help="approval lifetime in seconds")
+    sign.add_argument("--output", required=True, type=Path)
     apply = commands.add_parser("apply", help="run the planned import and verify the result")
     apply.add_argument("--bundle", required=True, type=Path)
     apply.add_argument("--plan", required=True, type=Path)
+    apply.add_argument("--approval", required=True, type=Path, help="detached signed approval")
+    apply.add_argument("--trusted-key-arn", required=True, help="full KMS key ARN from protected deployment settings")
     verify = commands.add_parser("verify", help="read back the target without modifying AWS")
     verify.add_argument("--plan", required=True, type=Path)
     for command in (export, apply):
@@ -62,10 +72,22 @@ def main(argv=None):
             for dashboard, bindings in sorted(plan["expected_bindings"].items()):
                 for binding in bindings:
                     print(f"  {dashboard} -> {' -> '.join(binding['path'])}: {binding['manifest']}")
+        elif args.command == "sign":
+            if args.output.exists():
+                raise FileExistsError(f"output already exists: {args.output}")
+            plan = load_plan(args.plan)
+            approval = sign_plan(args.bundle, plan, args.key_arn, args.signer_profile, args.valid_for)
+            with open(args.output, "x", encoding="utf-8", opener=private_opener) as stream:
+                json.dump(approval, stream, indent=2, sort_keys=True)
+                stream.write("\n")
+            print(f"Signed plan {plan['plan_id']}: {args.output}")
         else:
             plan = load_plan(args.plan)
             if args.command == "apply":
-                checked = apply_plan(args.bundle, plan, args.timeout, args.poll_interval)
+                checked = apply_plan(
+                    args.bundle, plan, args.timeout, args.poll_interval,
+                    approval=read_approval(args.approval), trusted_key=args.trusted_key_arn,
+                )
             else:
                 checked = verify_plan(plan)
             print(f"Verified {checked} S3 manifest binding(s).")

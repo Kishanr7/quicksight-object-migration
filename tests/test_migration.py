@@ -14,6 +14,7 @@ from zipfile import ZipFile
 import boto3
 from botocore.stub import ANY, Stubber
 
+from quicksight_migration.approval import approval_claims
 from quicksight_migration.aws import apply_plan, connect, import_source, verify_bindings, wait_for_job
 from quicksight_migration.cli import main
 from quicksight_migration.model import Environment, MigrationError, build_plan, config_from, load_plan, plan_digest
@@ -25,6 +26,15 @@ REGION = "us-east-1"
 DEV = "dev-reporting"
 PROD = "prod-reporting"
 KEY = "manifests/sales.json"
+TRUSTED_KEY = f"arn:aws:kms:{REGION}:{TARGET}:key/12345678-1234-1234-1234-123456789012"
+
+
+def approval_fixture(plan):
+    now = int(time.time())
+    return {
+        "approval": approval_claims(plan, TRUSTED_KEY, now, now + 3600),
+        "signature": base64.b64encode(b"s" * 3309).decode("ascii"),
+    }
 
 
 def arn(kind, asset, account=SOURCE):
@@ -101,6 +111,7 @@ class MigrationTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.config_path = self.root / "migration.json"
         self.plan_path = self.root / "promotion.plan.json"
+        self.approval_path = self.root / "promotion.approval.json"
         self.bundle = self.root / "export.qs"
         self.config = {
             "source": {"account_id": SOURCE, "region": REGION},
@@ -110,6 +121,10 @@ class MigrationTests(unittest.TestCase):
         }
         self.write_config()
         self.write_bundle()
+        # The deployment unit tests isolate KMS. The wire tests supply it over TLS.
+        verifier = patch("quicksight_migration.aws.verify_signature")
+        verifier.start()
+        self.addCleanup(verifier.stop)
 
     def write_config(self):
         self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
@@ -121,6 +136,11 @@ class MigrationTests(unittest.TestCase):
 
     def plan(self):
         return build_plan(self.bundle, config_from(self.config_path))
+
+    def apply_approved(self, plan, timeout=1, interval=1):
+        return apply_plan(
+            self.bundle, plan, timeout, interval, approval=approval_fixture(plan), trusted_key=TRUSTED_KEY,
+        )
 
     def run_cli(self, *arguments):
         output, errors = io.StringIO(), io.StringIO()
@@ -183,8 +203,10 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual((code, errors), (0, ""))
                 self.assertIn("prod-operations -> prod-sales -> prod-base -> prod-sales", output)
                 self.assertEqual(load_plan(self.plan_path), plan)
+                self.approval_path.write_text(json.dumps(approval_fixture(plan)), encoding="utf-8")
                 for args in (
-                    ("apply", "--plan", self.plan_path, "--bundle", exported),
+                    ("apply", "--plan", self.plan_path, "--bundle", exported,
+                     "--approval", self.approval_path, "--trusted-key-arn", TRUSTED_KEY),
                     ("verify", "--plan", self.plan_path),
                 ):
                     code, output, errors = self.run_cli(*args)
@@ -204,7 +226,7 @@ class MigrationTests(unittest.TestCase):
             stub.add_response("describe_asset_bundle_import_job", {"JobStatus": "SUCCESSFUL"}, req)
             add_readback(stub)
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(apply_plan(self.bundle, plan, 1, 1), 1)
+                self.assertEqual(self.apply_approved(plan), 1)
             stub.assert_no_pending_responses()
 
     def test_failed_rollback_reports_failure(self):
@@ -226,15 +248,16 @@ class MigrationTests(unittest.TestCase):
         self.bundle.write_bytes(self.bundle.read_bytes() + b"changed")
         with patch("quicksight_migration.aws.connect") as session:
             with self.assertRaisesRegex(MigrationError, "bundle changed"):
-                apply_plan(self.bundle, plan, 1, 1)
+                self.apply_approved(plan)
             session.assert_not_called()
 
     def test_expired_plan_never_connects_to_aws(self):
         plan = self.plan()
         plan["created_at"] = int(time.time()) - 14 * 86400
+        plan["plan_id"] = plan_digest({key: value for key, value in plan.items() if key != "plan_id"})
         with patch("quicksight_migration.aws.connect") as session:
             with self.assertRaisesRegex(MigrationError, "safe import window"):
-                apply_plan(self.bundle, plan, 1, 1)
+                self.apply_approved(plan)
             session.assert_not_called()
 
     def test_changed_plan_is_rejected(self):
@@ -243,6 +266,32 @@ class MigrationTests(unittest.TestCase):
         self.plan_path.write_text(json.dumps(plan), encoding="utf-8")
         with self.assertRaisesRegex(MigrationError, "changed after creation"):
             load_plan(self.plan_path)
+
+    def test_approval_that_expires_during_staging_never_starts_import(self):
+        plan = self.plan()
+        approval = approval_fixture(plan)
+        clock = [approval["approval"]["issued_at"]]
+        client = aws_client("quicksight")
+        session = Mock()
+        session.client.return_value = client
+        req = {"AwsAccountId": TARGET, "AssetBundleImportJobId": "qsm-" + plan["plan_id"]}
+
+        def stage(*args):
+            clock[0] = approval["approval"]["expires_at"]
+            return {"S3Uri": "s3://staging/fixture.qs"}
+
+        with (Stubber(client) as stub,
+              patch("quicksight_migration.aws.connect", return_value=session),
+              patch("quicksight_migration.aws.import_source", side_effect=stage),
+              patch("quicksight_migration.aws.time.time", side_effect=lambda: clock[0]),
+              contextlib.redirect_stdout(io.StringIO())):
+            stub.add_client_error(
+                "describe_asset_bundle_import_job", service_error_code="ResourceNotFoundException",
+                expected_params=req,
+            )
+            with self.assertRaisesRegex(MigrationError, "approval has expired"):
+                apply_plan(self.bundle, plan, 1, 1, approval=approval, trusted_key=TRUSTED_KEY)
+            stub.assert_no_pending_responses()
 
     def test_same_environment_requires_prefix(self):
         self.config["target"]["account_id"] = SOURCE
@@ -344,7 +393,7 @@ class MigrationTests(unittest.TestCase):
             add_readback(stub, bucket=DEV)
             with contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaisesRegex(MigrationError, "verification failed"):
-                    apply_plan(self.bundle, plan, 1, 1)
+                    self.apply_approved(plan)
             stub.assert_no_pending_responses()
 
     def test_plan_refuses_to_overwrite_output(self):
@@ -396,5 +445,5 @@ class MigrationTests(unittest.TestCase):
         self.plan_path.write_text(json.dumps(plan), encoding="utf-8")
         with patch("quicksight_migration.aws.connect") as aws:
             with self.assertRaisesRegex(MigrationError, "unrelated datasets: extra"):
-                apply_plan(self.bundle, load_plan(self.plan_path), 1, 1)
+                self.apply_approved(load_plan(self.plan_path))
             aws.assert_not_called()

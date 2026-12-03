@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -17,11 +18,14 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
-from test_migration import DEV, KEY, PROD, REGION, SOURCE, TARGET, arn, fixture_assets
+from quicksight_migration.model import plan_digest
+from test_migration import DEV, KEY, PROD, REGION, SOURCE, TARGET, TRUSTED_KEY, arn, fixture_assets
 
 
 SOURCE_KEY = "QSLOCALTESTSOURCE"
 TARGET_KEY = "QSLOCALTESTTARGET"
+APPROVER_KEY = "QSLOCALTESTAPPROVER"
+APPROVER = "777788889999"
 STAGING_BUCKET = "destination-staging"
 
 
@@ -87,11 +91,37 @@ class Handler(BaseHTTPRequestHandler):
     def identity(self):
         match = re.search(r"Credential=([^/]+)/", self.headers.get("Authorization", ""))
         if match:
-            return {SOURCE_KEY: SOURCE, TARGET_KEY: TARGET}.get(match[1])
+            return {SOURCE_KEY: SOURCE, TARGET_KEY: TARGET, APPROVER_KEY: APPROVER}.get(match[1])
+
+    def kms(self, operation, account, payload):
+        if payload.get("KeyId") != TRUSTED_KEY or payload.get("SigningAlgorithm") != "ML_DSA_SHAKE_256":
+            return self.kms_error("ValidationException")
+        if payload.get("MessageType") != "RAW":
+            return self.kms_error("ValidationException")
+        message = base64.b64decode(payload["Message"], validate=True)
+        # Deterministic stand-in for KMS. Real signature algorithm tests use OpenSSL.
+        signature = (hmac.digest(b"wire test only", message, "sha256") * 104)[:3309]
+        response = {"KeyId": TRUSTED_KEY, "SigningAlgorithm": "ML_DSA_SHAKE_256"}
+        if operation == "TrentService.Sign" and account == APPROVER:
+            self.server.operations.append(("kms-sign", json.loads(message)))
+            return self.respond({**response, "Signature": base64.b64encode(signature).decode("ascii")})
+        if operation == "TrentService.Verify" and account == TARGET:
+            self.server.operations.append(("kms-verify", json.loads(message)))
+            submitted = base64.b64decode(payload["Signature"], validate=True)
+            if not hmac.compare_digest(signature, submitted):
+                return self.kms_error("KMSInvalidSignatureException")
+            return self.respond({**response, "SignatureValid": True})
+        return self.kms_error("AccessDeniedException")
+
+    def kms_error(self, kind):
+        self.respond({"__type": f"com.amazonaws.kms#{kind}", "message": kind}, 400)
 
     def do_POST(self):
         path = urlsplit(self.path).path
         account = self.identity()
+        operation = self.headers.get("X-Amz-Target", "")
+        if path == "/" and operation.startswith("TrentService."):
+            return self.kms(operation, account, json.loads(self.read_body()))
         if path == "/" and account:
             if b"Action=GetCallerIdentity" not in self.read_body():
                 return self.error("InvalidAction", 400)
@@ -233,11 +263,13 @@ class WireTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.bundle = self.root / "assets.qs"
         self.plan = self.root / "promotion.plan.json"
+        self.approval = self.root / "promotion.approval.json"
         self.config = self.root / "config.json"
         credentials = self.root / "credentials"
         credentials.write_text(
             f"[test-source]\naws_access_key_id={SOURCE_KEY}\naws_secret_access_key=local-source-secret\n"
-            f"[test-target]\naws_access_key_id={TARGET_KEY}\naws_secret_access_key=local-target-secret\n",
+            f"[test-target]\naws_access_key_id={TARGET_KEY}\naws_secret_access_key=local-target-secret\n"
+            f"[test-approver]\naws_access_key_id={APPROVER_KEY}\naws_secret_access_key=local-approver-secret\n",
             encoding="ascii",
         )
         aws_config = self.root / "aws-config"
@@ -294,13 +326,21 @@ class WireTests(unittest.TestCase):
         return self.run_cli("plan", "--config", self.config, "--bundle", self.bundle,
                             "--output", self.plan, fail=fail)
 
-    def apply(self, *args, fail=None):
+    def sign(self, profile="test-approver", fail=None):
+        return self.run_cli(
+            "sign", "--plan", self.plan, "--bundle", self.bundle, "--key-arn", TRUSTED_KEY,
+            "--signer-profile", profile, "--output", self.approval, fail=fail,
+        )
+
+    def apply(self, *args, fail=None, key=TRUSTED_KEY):
         return self.run_cli("apply", "--plan", self.plan, "--bundle", self.bundle,
+                            "--approval", self.approval, "--trusted-key-arn", key,
                             "--timeout", 3, "--poll-interval", 1, *args, fail=fail)
 
     def generate_plan(self):
         self.bundle.write_bytes(self.server.bundle)
         self.plan_bundle()
+        self.sign()
 
     def test_complete_promotion_with_two_profiles_over_tls(self):
         self.settings["prefix"] = "prod-"
@@ -311,6 +351,7 @@ class WireTests(unittest.TestCase):
         self.assertEqual(self.bundle.read_bytes(), self.server.bundle)
         self.plan_bundle()
         self.assertEqual(self.server.calls("identity"), [SOURCE])
+        self.sign()
         self.server.outcomes = ["IN_PROGRESS", "SUCCESSFUL"]
         self.assertIn("Verified 1", self.apply().stdout)
         self.assertIn("Verified 1", self.run_cli("verify", "--plan", self.plan).stdout)
@@ -321,6 +362,8 @@ class WireTests(unittest.TestCase):
         self.assertEqual(request["OverrideParameters"]["DataSources"][0]["Credentials"]["SecretArn"],
                          self.settings["bindings"]["sales"]["secret_arn"])
         self.assertEqual(self.server.calls("dashboards"), ["prod-operations"] * 3)
+        self.assertEqual(len(self.server.calls("kms-sign")), 1)
+        self.assertEqual(len(self.server.calls("kms-verify")), 2)
 
     def test_expired_download_can_resume_without_reexporting(self):
         self.prepare()
@@ -387,7 +430,7 @@ class WireTests(unittest.TestCase):
         self.generate_plan()
         self.bundle.write_bytes(self.bundle.read_bytes() + b"changed")
         self.apply(fail="bundle changed after planning")
-        self.assertFalse(self.server.operations)
+        self.assertEqual([item[0] for item in self.server.operations], ["kms-sign"])
 
     def test_successful_import_with_wrong_manifest_fails(self):
         self.prepare()
@@ -438,14 +481,14 @@ class WireTests(unittest.TestCase):
         plan["target"]["account_id"] = SOURCE
         self.plan.write_text(json.dumps(plan), encoding="utf-8")
         self.apply(fail="changed after creation")
-        self.assertFalse(self.server.operations)
+        self.assertEqual([item[0] for item in self.server.operations], ["kms-sign"])
 
     def test_missing_profile_never_contacts_the_server(self):
         self.settings["target"]["profile"] = "unconfigured"
         self.prepare()
         self.generate_plan()
         self.apply(fail="unconfigured")
-        self.assertFalse(self.server.operations)
+        self.assertEqual([item[0] for item in self.server.operations], ["kms-sign"])
 
     def test_distinct_plans_reuse_the_same_staged_artifact_safely(self):
         self.settings["staging_bucket"] = STAGING_BUCKET
@@ -456,9 +499,11 @@ class WireTests(unittest.TestCase):
         self.apply()
         first = json.loads(self.plan.read_text(encoding="utf-8"))["plan_id"]
         self.plan.unlink()
+        self.approval.unlink()
         self.plan_bundle()
         second = json.loads(self.plan.read_text(encoding="utf-8"))["plan_id"]
         self.assertNotEqual(first, second)
+        self.sign()
         self.apply()
         self.assertEqual(len(self.server.objects), 1)
         self.assertEqual(len(self.server.calls("stage-head")), 1)
@@ -511,9 +556,71 @@ class WireTests(unittest.TestCase):
         self.assertFalse(self.server.operations)
 
     @unittest.skipIf(os.name == "nt", "Windows uses inherited ACLs")
-    def test_export_and_plan_files_are_private_on_posix(self):
+    def test_export_plan_and_approval_files_are_private_on_posix(self):
         self.prepare()
         self.export()
         self.plan_bundle()
-        for path in (self.bundle, self.plan):
+        self.sign()
+        for path in (self.bundle, self.plan, self.approval):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_apply_without_approval_cannot_reach_aws(self):
+        result = subprocess.run(
+            [self.executable, "apply", "--plan", str(self.plan), "--bundle", str(self.bundle)],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=20,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("--approval", result.stderr)
+        self.assertFalse(self.server.operations)
+
+    def test_trusted_key_cannot_be_selected_by_the_approval(self):
+        self.prepare()
+        self.generate_plan()
+        other_key = TRUSTED_KEY[:-1] + "3"
+        self.apply(key=other_key, fail="does not match this plan, destination, or trusted key")
+        self.assertEqual([item[0] for item in self.server.operations], ["kms-sign"])
+
+    def test_deploy_role_cannot_sign(self):
+        self.prepare()
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle()
+        self.sign(profile="test-target", fail="AccessDeniedException")
+        self.assertFalse(self.approval.exists())
+        self.assertFalse(self.server.calls("import"))
+
+    def test_changed_bundle_cannot_be_signed(self):
+        self.prepare()
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle()
+        self.bundle.write_bytes(self.bundle.read_bytes() + b"changed")
+        self.sign(fail="bundle changed after planning")
+        self.assertFalse(self.approval.exists())
+        self.assertFalse(self.server.operations)
+
+    def test_approver_role_cannot_apply_to_target(self):
+        self.settings["target"]["profile"] = "test-approver"
+        self.prepare()
+        self.generate_plan()
+        self.apply(fail=f"credentials do not belong to account {TARGET}")
+        self.assertFalse(self.server.calls("kms-verify"))
+        self.assertFalse(self.server.calls("import"))
+
+    def test_modified_bundle_plan_and_claims_with_rebuilt_hashes_fail_kms(self):
+        self.prepare()
+        self.generate_plan()
+        with ZipFile(self.bundle, "a") as archive:
+            archive.writestr("theme/unreviewed.json", "{}")
+        bundle_sha256 = hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+        plan = json.loads(self.plan.read_text(encoding="utf-8"))
+        plan.pop("plan_id")
+        plan["bundle_sha256"] = bundle_sha256
+        plan["override_permissions"] = {"Dashboards": [{"DashboardIds": ["*"]}]}
+        plan_id = plan_digest(plan)
+        self.plan.write_text(json.dumps({**plan, "plan_id": plan_id}), encoding="utf-8")
+        package = json.loads(self.approval.read_text(encoding="utf-8"))
+        package["approval"].update(plan_id=plan_id, bundle_sha256=bundle_sha256)
+        self.approval.write_text(json.dumps(package), encoding="utf-8")
+        self.apply(fail="KMS rejected the approval signature")
+        self.assertEqual(len(self.server.calls("kms-verify")), 1)
+        self.assertFalse(self.server.calls("stage"))
+        self.assertFalse(self.server.calls("import"))

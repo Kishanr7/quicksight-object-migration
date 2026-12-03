@@ -18,6 +18,10 @@ from botocore.exceptions import ClientError
 
 from qs_preflight import load_bundle
 
+from .approval import (
+    MAX_APPROVAL_AGE, approval_claims, check_approval_window, key_region, sign_approval,
+    validate_approval, verify_signature,
+)
 from .model import (
     BODY_LIMIT, STAGED_LIMIT, Environment, MigrationError, bundle_digest, dataset_links,
     inspect_bundle_inventory, resource_id, walk_paths,
@@ -179,8 +183,8 @@ def import_source(bundle, plan, session, target):
     return {"S3Uri": f"s3://{bucket}/{key}"}
 
 
-def apply_plan(bundle, plan, timeout, interval):
-    age = time.time() - plan["created_at"]
+def check_plan_bundle(bundle, plan, now):
+    age = now - plan["created_at"]
     if not -60 <= age < MAX_PLAN_AGE:
         raise MigrationError("plan timestamp is outside the safe import window; generate a fresh plan")
     if bundle_digest(bundle) != plan["bundle_sha256"]:
@@ -195,8 +199,27 @@ def apply_plan(bundle, plan, timeout, interval):
             for binding in bindings
             for dataset_id in binding["path"][:-1]
         })
+
+
+def sign_plan(bundle, plan, key_arn, profile, validity):
+    region = key_region(key_arn)
+    if type(validity) is not int or not 1 <= validity <= MAX_APPROVAL_AGE:
+        raise MigrationError("approval validity must be between 1 and 86400 seconds")
+    now = int(time.time())
+    check_plan_bundle(bundle, plan, now)
+    expires = min(now + validity, plan["created_at"] + MAX_PLAN_AGE)
+    claims = approval_claims(plan, key_arn, now, expires)
+    session = boto3.Session(profile_name=profile, region_name=region)
+    return sign_approval(https_client(session, "kms"), claims)
+
+
+def apply_plan(bundle, plan, timeout, interval, *, approval, trusted_key):
+    check_plan_bundle(bundle, plan, int(time.time()))
+    claims, signature = validate_approval(approval, plan, trusted_key)
     target = Environment.parse(plan["target"], "target")
     session = connect(target)
+    kms = https_client(session, "kms", region_name=key_region(trusted_key))
+    verify_signature(kms, claims, signature)
     client = quicksight(session)
     job_id = "qsm-" + plan["plan_id"]
     request = {"AwsAccountId": target.account_id, "AssetBundleImportJobId": job_id}
@@ -208,8 +231,11 @@ def apply_plan(bundle, plan, timeout, interval):
             raise
         try:
             overrides = {"OverridePermissions": plan["override_permissions"]} if "override_permissions" in plan else {}
+            check_approval_window(claims)
+            source = import_source(bundle, plan, session, target)
+            check_approval_window(claims)
             client.start_asset_bundle_import_job(
-                **request, AssetBundleImportSource=import_source(bundle, plan, session, target),
+                **request, AssetBundleImportSource=source,
                 OverrideParameters=plan["override_parameters"], FailureAction="ROLLBACK", **overrides,
             )
         except ClientError as start_error:

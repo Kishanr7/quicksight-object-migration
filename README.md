@@ -2,7 +2,7 @@
 
 `qs-migrate` promotes S3-backed Amazon QuickSight dashboards between AWS
 environments. It exports dashboard dependencies, produces a reviewable plan,
-imports through the Asset Bundle APIs, and reads back the published dashboard
+requires a signed approval before import, and reads back the published dashboard
 to verify its S3 manifest bindings.
 
 ## Install
@@ -13,7 +13,7 @@ verify use the AWS credential chain or named profiles. Plan works offline.
 Install from the GitHub release assets.
 
 ```sh
-python -m pip install https://github.com/Kishanr7/quicksight-object-migration/releases/download/v0.1.1/quicksight_object_migration-0.1.1-py3-none-any.whl
+python -m pip install https://github.com/Kishanr7/quicksight-object-migration/releases/download/v0.2.0/quicksight_object_migration-0.2.0-py3-none-any.whl
 ```
 
 ## Promote a dashboard
@@ -25,15 +25,19 @@ IDs. Map each source data source ID to its exact target manifest URI.
 ```sh
 qs-migrate export --config migration.json --output dashboards.qs
 qs-migrate plan --config migration.json --bundle dashboards.qs --output prod.plan.json
-qs-migrate apply --plan prod.plan.json --bundle dashboards.qs
+qs-migrate sign --plan prod.plan.json --bundle dashboards.qs --signer-profile quicksight-approver \
+  --key-arn "$APPROVAL_KEY_ARN" --output prod.approval.json
+qs-migrate apply --plan prod.plan.json --bundle dashboards.qs --approval prod.approval.json \
+  --trusted-key-arn "$APPROVAL_KEY_ARN"
 qs-migrate verify --plan prod.plan.json
 ```
 
 You can also start with a QuickSight JSON export made with all dependencies
 and without source permissions.
 Review the bundle inventory and bindings listed in the plan JSON before applying.
-The planner rejects unrelated datasets and exported permissions. Apply verifies the planned bundle and
-target AWS identity, then imports every asset in the bundle. The destination
+The planner rejects unrelated datasets and exported permissions. Apply verifies
+the planned bundle, trusted signature, and target AWS identity before it starts
+an import. It imports every asset in the reviewed bundle. The destination
 IDs are preserved unless you set `prefix`. Use a prefix for imports into
 the same account and region. A migration can update existing target assets
 whose IDs match.
@@ -42,6 +46,27 @@ Apply requests AWS rollback for failed import jobs, then checks the published
 dashboard after a successful import. A binding mismatch fails apply and leaves
 the job ID in the output. A successful AWS import with a read-back mismatch
 requires a corrective import. Verify is a read-only recheck.
+
+### Set up the approval roles
+
+- Provision an asymmetric AWS KMS key with `KeyUsage=SIGN_VERIFY` and an ML-DSA
+  key spec such as `ML_DSA_65`. Use the full key ARN. Store the trusted ARN in
+  protected deployment settings, outside the plan and approval artifacts.
+- Give the human approval role `kms:Sign` on that key. Give the deploy role
+  `kms:Verify` on the same key and the target QuickSight permissions. Limit
+  both key grants to `ML_DSA_SHAKE_256`. For cross-account roles, configure the
+  key policy and the role's IAM policy.
+- Review the bundle inventory, expected target bindings, and permission
+  overrides before signing. The detached approval binds the entire plan,
+  including its bundle digest and destination. It defaults to one hour and
+  supports at most 24 hours via `--valid-for`. An expired approval is rejected.
+  A new approval for the same unexpired plan retains the AWS job ID.
+- Give QuickSight write access only to the protected deployment runner.
+  Signature enforcement applies to this CLI. A role that can call the import
+  API directly can bypass the CLI.
+
+[KMS key specs](https://docs.aws.amazon.com/kms/latest/developerguide/symm-asymm-choose-key-spec.html)
+and [ML-DSA permissions guidance](https://aws.amazon.com/blogs/security/quantum-resistant-signing-on-aws-part-2-enforce-your-ml-dsa-algorithm-policy-with-scps-and-iam/).
 
 ### Credentials, permissions, and retries
 
@@ -54,7 +79,7 @@ requires a corrective import. Verify is a read-only recheck.
   `secret_arn` for a supported credentials override. Both must belong to
   the target account. Configure sharing with optional `override_permissions`
   in AWS `OverridePermissions` format. Exports omit source permissions.
-- Rerun apply with the same bundle and plan to resume or recheck the same
+- Rerun apply with the same bundle, plan, and a valid approval to resume or recheck the same
   AWS import job. Plans expire for apply after 13 days, within AWS's 14-day
   job history. Create a fresh plan to start a new import. If export times
   out, reuse the printed job ID with `export --resume-job ID`.
@@ -63,7 +88,7 @@ requires a corrective import. Verify is a read-only recheck.
   `qs-migrate/`. The caller needs put and read access, including checksum
   retrieval. Configure a bucket lifecycle rule to expire staged bundles
   after your replay window. The maximum bundle size is 1 GiB.
-- Keep reviewed plans and bundles private in your CI artifact store. They
+- Keep reviewed plans, approvals, and bundles private in your CI artifact store. They
   contain environment resource names and may identify target principals.
 
 ### Transport and storage
@@ -71,7 +96,7 @@ requires a corrective import. Verify is a read-only recheck.
 AWS requests and export downloads require HTTPS with certificate verification.
 Downloads reject redirects to plaintext HTTP. The AWS SDK and Python's TLS
 implementation handle network encryption. SHA-256 checks bundle integrity.
-Local plans and exports are plaintext and created with owner-only permissions
+Local plans, approvals, and exports are plaintext and created with owner-only permissions
 on POSIX. On Windows, use a private directory with appropriate ACLs.
 Use encrypted storage for sensitive artifacts. Staged objects inherit the
 destination S3 bucket's encryption settings.
