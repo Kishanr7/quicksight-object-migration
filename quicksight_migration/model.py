@@ -3,8 +3,10 @@
 import hashlib
 import json
 import re
+import secrets
 import time
 from dataclasses import dataclass
+from zipfile import ZipFile
 
 from qs_preflight import check_bundle, load_bundle, references, unique_fields
 
@@ -174,6 +176,34 @@ def plan_digest(payload):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def inspect_bundle_inventory(bundle, selected_datasets):
+    """Reject unreviewed datasets and embedded permissions in any bundle asset."""
+    inventory = []
+    dataset_entries = set()
+    with ZipFile(bundle) as archive:
+        for member in archive.infolist():
+            if member.is_dir():
+                continue
+            name = member.filename
+            if not name.endswith(".json") or any(ord(char) < 32 for char in name):
+                raise MigrationError("bundle contains a file outside the QuickSight JSON inventory")
+            if name.startswith("dataset/"):
+                dataset_entries.add(name.removeprefix("dataset/").removesuffix(".json"))
+            with archive.open(member) as stream:
+                asset = json.load(stream, object_pairs_hook=unique_fields)
+            if not isinstance(asset, dict):
+                raise MigrationError(f"{name} must contain a JSON object")
+            if asset.get("permissions"):
+                raise MigrationError(f"{name} includes source permissions; re-export without permissions")
+            inventory.append(name)
+    if len(inventory) != len(set(inventory)):
+        raise MigrationError("bundle contains duplicate resource files")
+    unrelated = dataset_entries - set(selected_datasets)
+    if unrelated:
+        raise MigrationError("bundle contains unrelated datasets: " + ", ".join(sorted(unrelated)))
+    return sorted(inventory)
+
+
 def build_plan(bundle, config):
     source = Environment.parse(config["source"], "source")
     target = Environment.parse(config["target"], "target")
@@ -218,10 +248,13 @@ def build_plan(bundle, config):
     if findings:
         raise MigrationError("preflight failed: " + "; ".join(findings))
 
+    seen_datasets = set()
+
     def links(dataset_id):
         dataset = assets["dataset"].get(dataset_id)
         if dataset is None:
             raise MigrationError(f"dataset {dataset_id} is missing from the bundle")
+        seen_datasets.add(dataset_id)
         return dataset_links(dataset, source)
 
     expected = {}
@@ -240,6 +273,7 @@ def build_plan(bundle, config):
         ]
     if seen_sources != set(config["bindings"]):
         raise MigrationError("bundle contains data sources outside the selected dashboard paths")
+    inventory = inspect_bundle_inventory(bundle, seen_datasets)
     params = {"DataSources": api_entries}
     if prefix:
         params["ResourceIdOverrideConfiguration"] = {"PrefixForAllResources": prefix}
@@ -248,11 +282,13 @@ def build_plan(bundle, config):
     payload = {
         "schema_version": 1,
         "created_at": int(time.time()),
+        "nonce": secrets.token_hex(16),
         "source": config["source"],
         "target": config["target"],
         "bundle_sha256": digest,
         "override_parameters": params,
         "expected_bindings": expected,
+        "planned_assets": inventory,
     }
     for key in ("override_permissions", "staging_bucket"):
         if key in config:
@@ -271,6 +307,6 @@ def load_plan(path):
         payload, "plan",
         ("schema_version", "created_at", "source", "target", "bundle_sha256",
          "override_parameters", "expected_bindings"),
-        ("override_permissions", "staging_bucket"),
+        ("override_permissions", "staging_bucket", "nonce", "planned_assets"),
     )
     return plan

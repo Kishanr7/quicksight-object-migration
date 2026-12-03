@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import os
+import ssl
 import tempfile
 import time
 import urllib.error
@@ -18,7 +19,8 @@ from botocore.exceptions import ClientError
 from qs_preflight import load_bundle
 
 from .model import (
-    BODY_LIMIT, STAGED_LIMIT, Environment, MigrationError, bundle_digest, dataset_links, resource_id, walk_paths,
+    BODY_LIMIT, STAGED_LIMIT, Environment, MigrationError, bundle_digest, dataset_links,
+    inspect_bundle_inventory, resource_id, walk_paths,
 )
 
 
@@ -28,15 +30,22 @@ MAX_PLAN_AGE = 13 * 24 * 60 * 60
 
 def connect(environment):
     session = boto3.Session(profile_name=environment.profile, region_name=environment.region)
-    sts = session.client("sts")
+    sts = https_client(session, "sts")
     if sts.get_caller_identity()["Account"] != environment.account_id:
         raise MigrationError(f"AWS credentials do not belong to account {environment.account_id}")
     return session
 
 
+def https_client(session, service, **kwargs):
+    client = session.client(service, **kwargs)
+    if urllib.parse.urlsplit(client.meta.endpoint_url).scheme != "https":
+        raise MigrationError(f"{service} must use an HTTPS endpoint")
+    return client
+
+
 def quicksight(session):
     # Reconcile writes with Describe rather than blindly retrying Start.
-    return session.client("quicksight", config=Config(retries={"total_max_attempts": 1}))
+    return https_client(session, "quicksight", config=Config(retries={"total_max_attempts": 1}))
 
 
 def wait_for_job(describe, job_id, timeout, interval):
@@ -64,6 +73,24 @@ def wait_for_job(describe, job_id, timeout, interval):
         time.sleep(min(interval, remaining))
 
 
+class HTTPSOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise MigrationError("bundle download refused a redirect to a non-HTTPS endpoint")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_bundle_url(url):
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), HTTPSOnlyRedirect())
+    return opener.open(url, timeout=60)
+
+
+def private_opener(path, flags):
+    return os.open(path, flags, 0o600)
+
+
 def download_bundle(url, output):
     if not isinstance(url, str) or urllib.parse.urlsplit(url).scheme != "https":
         raise MigrationError("AWS did not return an HTTPS bundle download URL")
@@ -72,7 +99,7 @@ def download_bundle(url, output):
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         candidate = Path(directory) / "export.qs"
         try:
-            with urllib.request.urlopen(url, timeout=60) as response, candidate.open("wb") as stream:
+            with open_bundle_url(url) as response, open(candidate, "xb", opener=private_opener) as stream:
                 total = 0
                 for chunk in iter(lambda: response.read(1024 * 1024), b""):
                     total += len(chunk)
@@ -135,7 +162,7 @@ def import_source(bundle, plan, session, target):
         raise MigrationError("bundles over 20 MiB require a target-account staging_bucket")
     key = f"qs-migrate/{plan['bundle_sha256']}.qs"
     checksum = base64.b64encode(bytes.fromhex(plan["bundle_sha256"])).decode("ascii")
-    s3 = session.client("s3")
+    s3 = https_client(session, "s3")
     request = {"Bucket": bucket, "Key": key, "ExpectedBucketOwner": target.account_id}
     try:
         with bundle.open("rb") as stream:
@@ -158,6 +185,16 @@ def apply_plan(bundle, plan, timeout, interval):
         raise MigrationError("plan timestamp is outside the safe import window; generate a fresh plan")
     if bundle_digest(bundle) != plan["bundle_sha256"]:
         raise MigrationError("bundle changed after planning")
+    if "planned_assets" not in plan:
+        prefix = plan["override_parameters"].get("ResourceIdOverrideConfiguration", {}).get(
+            "PrefixForAllResources", ""
+        )
+        inspect_bundle_inventory(bundle, {
+            dataset_id.removeprefix(prefix)
+            for bindings in plan["expected_bindings"].values()
+            for binding in bindings
+            for dataset_id in binding["path"][:-1]
+        })
     target = Environment.parse(plan["target"], "target")
     session = connect(target)
     client = quicksight(session)

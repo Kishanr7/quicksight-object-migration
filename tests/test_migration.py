@@ -16,7 +16,7 @@ from botocore.stub import ANY, Stubber
 
 from quicksight_migration.aws import apply_plan, connect, import_source, verify_bindings, wait_for_job
 from quicksight_migration.cli import main
-from quicksight_migration.model import Environment, MigrationError, build_plan, config_from, load_plan
+from quicksight_migration.model import Environment, MigrationError, build_plan, config_from, load_plan, plan_digest
 
 
 SOURCE = "111122223333"
@@ -171,8 +171,9 @@ class MigrationTests(unittest.TestCase):
             add_readback(target, prefix="prod-")
             with (patch("quicksight_migration.aws.connect", side_effect=sessions),
                   patch("quicksight_migration.aws.uuid.uuid4", return_value=Mock(hex="fixture")),
-                  patch("quicksight_migration.aws.urllib.request.urlopen", return_value=io.BytesIO(self.bundle.read_bytes())),
+                  patch("quicksight_migration.aws.open_bundle_url", return_value=io.BytesIO(self.bundle.read_bytes())),
                   patch("quicksight_migration.aws.time.sleep"),
+                  patch("quicksight_migration.model.secrets.token_hex", return_value=plan["nonce"]),
                   patch("quicksight_migration.model.time.time", return_value=plan["created_at"])):
                 self.assertEqual(self.run_cli("export", "--config", self.config_path, "--output", exported)[0], 0)
                 self.assertEqual(exported.read_bytes(), self.bundle.read_bytes())
@@ -354,3 +355,46 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("exists", errors.lower())
         self.assertEqual(self.plan_path.read_text(), "review in progress")
+
+    def test_two_plans_built_in_one_second_have_distinct_job_ids(self):
+        with patch("quicksight_migration.model.time.time", return_value=1000):
+            first, second = self.plan(), self.plan()
+        self.assertNotEqual(first["plan_id"], second["plan_id"])
+        self.assertEqual(first["bundle_sha256"], second["bundle_sha256"])
+
+    def test_planner_rejects_unrelated_dataset_and_names_it(self):
+        assets = fixture_assets()
+        assets["dataset/unrelated"] = {"dataSetId": "unrelated"}
+        self.write_bundle(assets)
+        with self.assertRaisesRegex(MigrationError, "unrelated datasets: unrelated"):
+            self.plan()
+
+    def test_planner_rejects_embedded_permissions_even_on_bundled_theme(self):
+        assets = fixture_assets()
+        assets["theme/custom"] = {"permissions": [
+            {"principal": f"arn:aws:quicksight:{REGION}:{SOURCE}:group/default/reporting"}
+        ]}
+        self.write_bundle(assets)
+        with self.assertRaisesRegex(MigrationError, r"theme/custom.json includes source permissions"):
+            self.plan()
+
+    def test_plan_inventory_lists_bundled_dependencies(self):
+        assets = fixture_assets()
+        assets["theme/custom"] = {"resourceType": "theme"}
+        self.write_bundle(assets)
+        self.assertEqual(self.plan()["planned_assets"], sorted(name + ".json" for name in assets))
+
+    def test_legacy_plan_still_loads_and_blocks_added_unrelated_assets(self):
+        plan = self.plan()
+        del plan["planned_assets"]
+        del plan["nonce"]
+        assets = fixture_assets()
+        assets["dataset/extra"] = {"dataSetId": "extra"}
+        self.write_bundle(assets)
+        plan["bundle_sha256"] = hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+        plan["plan_id"] = plan_digest({key: value for key, value in plan.items() if key != "plan_id"})
+        self.plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        with patch("quicksight_migration.aws.connect") as aws:
+            with self.assertRaisesRegex(MigrationError, "unrelated datasets: extra"):
+                apply_plan(self.bundle, load_plan(self.plan_path), 1, 1)
+            aws.assert_not_called()
