@@ -1,0 +1,276 @@
+"""Configuration, export topology and immutable migration plans."""
+
+import hashlib
+import json
+import re
+import time
+from dataclasses import dataclass
+
+from qs_preflight import check_bundle, load_bundle, references, unique_fields
+
+
+BODY_LIMIT = 20 * 1024 * 1024
+STAGED_LIMIT = 1024 * 1024 * 1024
+
+
+class MigrationError(ValueError):
+    """A migration cannot safely progress."""
+
+
+def read_json(path):
+    with path.open(encoding="utf-8-sig") as stream:
+        return json.load(stream, object_pairs_hook=unique_fields)
+
+
+def object_fields(value, label, required, optional=()):
+    if not isinstance(value, dict):
+        raise MigrationError(f"{label} must be a JSON object")
+    missing = set(required) - value.keys()
+    extra = value.keys() - set(required) - set(optional)
+    if missing or extra:
+        raise MigrationError(f"{label}: missing fields {sorted(missing)}, unknown fields {sorted(extra)}")
+    return value
+
+
+def text(value, label):
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise MigrationError(f"{label} must be a nonempty string without surrounding spaces")
+    return value
+
+
+def identifier(value, label):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,512}", value):
+        raise MigrationError(f"{label} must be a QuickSight resource ID")
+    return value
+
+
+@dataclass(frozen=True)
+class Environment:
+    account_id: str
+    region: str
+    profile: str | None = None
+
+    @classmethod
+    def parse(cls, value, label):
+        fields = object_fields(value, label, ("account_id", "region"), ("profile",))
+        account_id = text(fields["account_id"], f"{label}.account_id")
+        if not re.fullmatch(r"[0-9]{12}", account_id):
+            raise MigrationError(f"{label}.account_id must contain 12 digits")
+        region = text(fields["region"], f"{label}.region")
+        if not re.fullmatch(r"[a-z0-9-]+", region):
+            raise MigrationError(f"{label}.region must be an AWS region name")
+        profile = text(fields["profile"], f"{label}.profile") if "profile" in fields else None
+        return cls(account_id, region, profile)
+
+    def key(self):
+        return self.account_id, self.region
+
+
+def manifest_parts(location):
+    location = text(location, "manifest")
+    bucket, _, key = location.removeprefix("s3://").partition("/")
+    if not location.startswith("s3://") or not bucket or not key or any(c.isspace() for c in bucket):
+        raise MigrationError("manifest must be an exact s3://bucket/key")
+    return bucket, key
+
+
+def config_from(path):
+    config = object_fields(
+        read_json(path), "configuration", ("source", "target", "dashboard_ids", "bindings"),
+        ("prefix", "override_permissions", "staging_bucket"),
+    )
+    source = Environment.parse(config["source"], "source")
+    target = Environment.parse(config["target"], "target")
+    prefix = config.get("prefix", "")
+    if prefix:
+        identifier(prefix, "prefix")
+    elif prefix != "":
+        raise MigrationError("prefix must be a string")
+    if source.key() == target.key() and not prefix:
+        raise MigrationError("same-account, same-region migrations require a target prefix")
+
+    ids = config["dashboard_ids"]
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 100:
+        raise MigrationError("dashboard_ids must contain 1 to 100 dashboard IDs")
+    ids = [identifier(item, "dashboard ID") for item in ids]
+    if len(ids) != len(set(ids)):
+        raise MigrationError("dashboard_ids contains duplicates")
+    bindings = config["bindings"]
+    if not isinstance(bindings, dict) or not bindings:
+        raise MigrationError("bindings must map source data source IDs to S3 manifests")
+    for source_id, binding in bindings.items():
+        identifier(source_id, "data source ID")
+        fields = object_fields(binding, f"binding {source_id}", ("manifest",), ("role_arn", "secret_arn"))
+        manifest_parts(fields["manifest"])
+        for field, service in (("role_arn", "iam"), ("secret_arn", "secretsmanager")):
+            if field in fields:
+                role = text(fields[field], field).split(":", 5)
+                if len(role) != 6 or role[0] != "arn" or role[2] != service or role[4] != target.account_id:
+                    raise MigrationError(f"{field} for {source_id} must belong to the target account")
+    if "override_permissions" in config and not isinstance(config["override_permissions"], dict):
+        raise MigrationError("override_permissions must use AWS OverridePermissions JSON")
+    if "staging_bucket" in config:
+        bucket = text(config["staging_bucket"], "staging_bucket")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket):
+            raise MigrationError("staging_bucket must be an S3 bucket name")
+    return config
+
+
+def resource_id(arn, kind, environment):
+    if not isinstance(arn, str):
+        raise MigrationError(f"expected a QuickSight {kind} ARN")
+    parts = arn.split(":", 5)
+    if len(parts) != 6 or parts[0] != "arn" or parts[2:5] != [
+        "quicksight", environment.region, environment.account_id
+    ]:
+        raise MigrationError(f"{kind} ARN does not belong to {environment.account_id}/{environment.region}")
+    resource_kind, _, name = parts[5].partition("/")
+    if resource_kind != kind:
+        raise MigrationError(f"expected a QuickSight {kind} ARN")
+    return identifier(name, f"{kind} ID")
+
+
+def dataset_links(dataset, environment, *, live=False):
+    dataset_key, source_key = ("DataSetArn", "DataSourceArn") if live else ("dataSetArn", "dataSourceArn")
+    parents = set(references(dataset, dataset_key))
+    rls_key = "RowLevelPermissionDataSet" if live else "rowLevelPermissionDataSet"
+    rls = dataset.get(rls_key)
+    if rls:
+        parents.add(rls.get("Arn" if live else "arn"))
+    return (
+        {resource_id(arn, "dataset", environment) for arn in parents},
+        {resource_id(arn, "datasource", environment) for arn in references(dataset, source_key)},
+    )
+
+
+def walk_paths(dataset_ids, links):
+    """Return dataset paths ending in every reachable data source."""
+    paths = set()
+
+    def visit(dataset_id, ancestors):
+        if dataset_id in ancestors:
+            raise MigrationError(f"cyclic dataset reference at {dataset_id}")
+        path = (*ancestors, dataset_id)
+        parents, sources = links(dataset_id)
+        paths.update((*path, source_id) for source_id in sources)
+        for parent_id in sorted(parents):
+            visit(parent_id, path)
+
+    for dataset_id in sorted(set(dataset_ids)):
+        visit(dataset_id, ())
+    return sorted(paths)
+
+
+def bundle_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def plan_digest(payload):
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def build_plan(bundle, config):
+    source = Environment.parse(config["source"], "source")
+    target = Environment.parse(config["target"], "target")
+    prefix = config.get("prefix", "")
+    size = bundle.stat().st_size
+    if not size or size > STAGED_LIMIT:
+        raise MigrationError("bundle size falls outside the AWS import limits")
+    if size > BODY_LIMIT and "staging_bucket" not in config:
+        raise MigrationError("bundles over 20 MiB require a target-account staging_bucket")
+    digest = bundle_digest(bundle)
+    assets = load_bundle(bundle)
+    if set(assets["dashboard"]) != set(config["dashboard_ids"]):
+        raise MigrationError("bundle dashboards must exactly match dashboard_ids")
+    if set(assets["datasource"]) != set(config["bindings"]):
+        raise MigrationError("bindings must exactly match the bundle's data source IDs")
+    for kind in ("dashboard", "dataset", "datasource"):
+        for asset_id in assets[kind]:
+            identifier(prefix + asset_id, f"target {kind} ID")
+            if source.key() == target.key():
+                if prefix + asset_id in assets[kind]:
+                    raise MigrationError(f"target {kind} ID {prefix + asset_id} collides with a source asset")
+    overrides = {}
+    api_entries = []
+    for source_id, binding in sorted(config["bindings"].items()):
+        if assets["datasource"][source_id].get("type") != "S3":
+            raise MigrationError(f"data source {source_id}: v0.1 supports S3 CSV manifest sources")
+        bucket, key = manifest_parts(binding["manifest"])
+        s3_params = {"ManifestFileLocation": {"Bucket": bucket, "Key": key}}
+        if "role_arn" in binding:
+            s3_params["RoleArn"] = binding["role_arn"]
+        params = {"S3Parameters": s3_params}
+        entry = {"DataSourceId": prefix + source_id, "DataSourceParameters": params}
+        if "secret_arn" in binding:
+            entry["Credentials"] = {"SecretArn": binding["secret_arn"]}
+        api_entries.append(entry)
+        overrides[source_id] = params
+    if len(api_entries) > 50:
+        raise MigrationError("AWS allows up to 50 data source overrides per import")
+    _, findings = check_bundle(
+        assets, overrides, {binding["manifest"] for binding in config["bindings"].values()}
+    )
+    if findings:
+        raise MigrationError("preflight failed: " + "; ".join(findings))
+
+    def links(dataset_id):
+        dataset = assets["dataset"].get(dataset_id)
+        if dataset is None:
+            raise MigrationError(f"dataset {dataset_id} is missing from the bundle")
+        return dataset_links(dataset, source)
+
+    expected = {}
+    seen_sources = set()
+    for dashboard_id, dashboard in sorted(assets["dashboard"].items()):
+        paths = walk_paths(
+            [resource_id(arn, "dataset", source) for arn in references(dashboard, "dataSetArn")], links
+        )
+        if not paths:
+            raise MigrationError(f"dashboard {dashboard_id} has no S3 binding to verify")
+        seen_sources.update(path[-1] for path in paths)
+        expected[prefix + dashboard_id] = [
+            {"path": [prefix + asset_id for asset_id in path],
+             "manifest": config["bindings"][path[-1]]["manifest"]}
+            for path in paths
+        ]
+    if seen_sources != set(config["bindings"]):
+        raise MigrationError("bundle contains data sources outside the selected dashboard paths")
+    params = {"DataSources": api_entries}
+    if prefix:
+        params["ResourceIdOverrideConfiguration"] = {"PrefixForAllResources": prefix}
+    if bundle_digest(bundle) != digest:
+        raise MigrationError("bundle changed while planning")
+    payload = {
+        "schema_version": 1,
+        "created_at": int(time.time()),
+        "source": config["source"],
+        "target": config["target"],
+        "bundle_sha256": digest,
+        "override_parameters": params,
+        "expected_bindings": expected,
+    }
+    for key in ("override_permissions", "staging_bucket"):
+        if key in config:
+            payload[key] = config[key]
+    return {**payload, "plan_id": plan_digest(payload)}
+
+
+def load_plan(path):
+    plan = read_json(path)
+    if not isinstance(plan, dict):
+        raise MigrationError("plan must be a JSON object")
+    payload = {key: value for key, value in plan.items() if key != "plan_id"}
+    if payload.get("schema_version") != 1 or plan.get("plan_id") != plan_digest(payload):
+        raise MigrationError("plan is unsupported or changed after creation; generate it again")
+    object_fields(
+        payload, "plan",
+        ("schema_version", "created_at", "source", "target", "bundle_sha256",
+         "override_parameters", "expected_bindings"),
+        ("override_permissions", "staging_bucket"),
+    )
+    return plan

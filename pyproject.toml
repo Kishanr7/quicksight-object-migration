@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quicksight-object-migration"
+version = "0.1.0"
+description = "Plan, apply and verify QuickSight S3-backed dashboard promotions"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "boto3>=1.40,<2",
+    "qs-preflight @ https://github.com/Kishanr7/qs-preflight/releases/download/v0.1.0/qs_preflight-0.1.0-py3-none-any.whl#sha256=0a335fcf1ef0bfd918c6a828cabd4b61984e6a818ebbd74b331a9288be73d09a",
+]
+
+[project.scripts]
+qs-migrate = "quicksight_migration.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["quicksight_migration"]
