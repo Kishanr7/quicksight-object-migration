@@ -13,6 +13,12 @@ from qs_preflight import check_bundle, load_bundle, references, unique_fields
 
 BODY_LIMIT = 20 * 1024 * 1024
 STAGED_LIMIT = 1024 * 1024 * 1024
+PERMISSION_ASSETS = {
+    "Dashboards": ("dashboard", "Dashboard", "describe_dashboard_permissions"),
+    "DataSets": ("dataset", "DataSet", "describe_data_set_permissions"),
+    "DataSources": ("datasource", "DataSource", "describe_data_source_permissions"),
+    "Themes": ("theme", "Theme", "describe_theme_permissions"),
+}
 
 
 class MigrationError(ValueError):
@@ -109,6 +115,10 @@ def config_from(path):
                 role = text(fields[field], field).split(":", 5)
                 if len(role) != 6 or role[0] != "arn" or role[2] != service or role[4] != target.account_id:
                     raise MigrationError(f"{field} for {source_id} must belong to the target account")
+                if field == "role_arn" and (role[3] or not role[5].startswith("role/")):
+                    raise MigrationError(f"{field} for {source_id} must be an IAM role ARN")
+                if field == "secret_arn" and not role[5].startswith("secret:"):
+                    raise MigrationError(f"{field} for {source_id} must be a Secrets Manager secret ARN")
     if "override_permissions" in config and not isinstance(config["override_permissions"], dict):
         raise MigrationError("override_permissions must use AWS OverridePermissions JSON")
     if "staging_bucket" in config:
@@ -204,6 +214,73 @@ def inspect_bundle_inventory(bundle, selected_datasets):
     return sorted(inventory)
 
 
+def permission_grants(value, target):
+    entry = object_fields(value, "permissions", ("Principals", "Actions"))
+    principals, actions = entry["Principals"], entry["Actions"]
+    if not isinstance(principals, list) or not 1 <= len(principals) <= 64:
+        raise MigrationError("Permissions.Principals must contain 1 to 64 target QuickSight ARNs")
+    if not isinstance(actions, list) or not 1 <= len(actions) <= 20 or not all(
+        isinstance(action, str) and re.fullmatch(r"quicksight:[A-Za-z][A-Za-z0-9]*", action)
+        for action in actions
+    ):
+        raise MigrationError("Permissions.Actions must contain 1 to 20 explicit QuickSight actions")
+    for principal in principals:
+        parts = principal.split(":", 5) if isinstance(principal, str) else []
+        if (len(parts) != 6 or parts[0] != "arn" or parts[2:5] != ["quicksight", target.region, target.account_id]
+                or not re.fullmatch(r"(?:user|group)/[^/]+/.+|namespace/[^/]+", parts[5])
+                or "*" in principal):
+            raise MigrationError(f"permission principals must be QuickSight ARNs in {target.account_id}/{target.region}")
+    return {(principal, action) for principal in principals for action in actions}
+
+
+def permission_rules(plan, target):
+    """Resolve reviewed permissions to the exact imported resources they affect."""
+    overrides = plan.get("override_permissions")
+    if overrides is None:
+        return {}
+    object_fields(overrides, "override_permissions", (), PERMISSION_ASSETS)
+    if not overrides:
+        raise MigrationError("override_permissions is empty; omit it to preserve existing grants")
+    if "planned_assets" not in plan:
+        raise MigrationError("generate a new plan to check permission overrides against its bundle inventory")
+    prefix = plan["override_parameters"].get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources", "")
+    rules = {}
+    for group, entries in overrides.items():
+        kind, stem, _ = PERMISSION_ASSETS[group]
+        id_field = f"{stem}Ids"
+        valid_ids = {
+            prefix + name.removeprefix(f"{kind}/").removesuffix(".json")
+            for name in plan["planned_assets"] if name.startswith(f"{kind}/")
+        }
+        if not isinstance(entries, list) or not 1 <= len(entries) <= 2:
+            raise MigrationError(f"override_permissions.{group} must contain 1 or 2 rules")
+        for entry in entries:
+            optional = ("Permissions", "LinkSharingConfiguration") if group == "Dashboards" else ("Permissions",)
+            object_fields(entry, f"override_permissions.{group} rule", (id_field,), optional)
+            ids = entry[id_field]
+            if not isinstance(ids, list) or not 1 <= len(ids) <= 50 or any(not isinstance(item, str) for item in ids):
+                raise MigrationError(f"{id_field} must contain 1 to 50 target IDs")
+            selected = valid_ids if ids == ["*"] else set(ids)
+            if not selected or not selected <= valid_ids:
+                raise MigrationError(f"{id_field} must target bundled assets using destination IDs, including any prefix")
+            expected = {}
+            if "Permissions" in entry:
+                expected["Permissions"] = permission_grants(entry["Permissions"], target)
+            if "LinkSharingConfiguration" in entry:
+                link = object_fields(entry["LinkSharingConfiguration"], "LinkSharingConfiguration", (), ("Permissions",))
+                expected["LinkSharingConfiguration"] = (
+                    permission_grants(link["Permissions"], target) if "Permissions" in link else set()
+                )
+            if not expected:
+                raise MigrationError(f"{group} rule must specify permissions")
+            for asset_id in selected:
+                scopes = rules.setdefault((group, asset_id), {})
+                if scopes.keys() & expected.keys():
+                    raise MigrationError(f"overlapping permission rules for {kind} {asset_id}")
+                scopes.update(expected)
+    return rules
+
+
 def build_plan(bundle, config):
     source = Environment.parse(config["source"], "source")
     target = Environment.parse(config["target"], "target")
@@ -293,6 +370,7 @@ def build_plan(bundle, config):
     for key in ("override_permissions", "staging_bucket"):
         if key in config:
             payload[key] = config[key]
+    permission_rules(payload, target)
     return {**payload, "plan_id": plan_digest(payload)}
 
 

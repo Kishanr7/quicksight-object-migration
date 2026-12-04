@@ -1,0 +1,25 @@
+{
+  "source": {"profile": "quicksight-dev", "account_id": "111122223333", "region": "us-east-1"},
+  "target": {"profile": "quicksight-qa", "account_id": "111122223333", "region": "us-east-1"},
+  "dashboard_ids": ["operations"],
+  "prefix": "qa-",
+  "bindings": {
+    "sales": {
+      "manifest": "s3://qa-reporting/manifests/sales.json",
+      "role_arn": "arn:aws:iam::111122223333:role/quicksight-qa-s3"
+    },
+    "returns": {
+      "manifest": "s3://qa-reporting/manifests/returns.json",
+      "role_arn": "arn:aws:iam::111122223333:role/quicksight-qa-s3"
+    }
+  },
+  "override_permissions": {
+    "Dashboards": [{
+      "DashboardIds": ["qa-operations"],
+      "Permissions": {
+        "Principals": ["arn:aws:quicksight:us-east-1:111122223333:group/default/qa-readers"],
+        "Actions": ["quicksight:DescribeDashboard", "quicksight:ListDashboardVersions", "quicksight:QueryDashboard"]
+      }
+    }]
+  }
+}

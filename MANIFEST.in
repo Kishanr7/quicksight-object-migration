@@ -1,1 +1,2 @@
-include examples/migration.json
+include examples/*.json
+include docs/migration-setup.md
