@@ -3,7 +3,22 @@
   "target": {"profile": "quicksight-prod", "account_id": "444455556666", "region": "us-east-1"},
   "dashboard_ids": ["operations"],
   "bindings": {
-    "sales": {"manifest": "s3://prod-reporting/manifests/sales.json"},
-    "returns": {"manifest": "s3://prod-reporting/manifests/returns.json"}
+    "sales": {
+      "manifest": "s3://prod-reporting/manifests/sales.json",
+      "role_arn": "arn:aws:iam::444455556666:role/quicksight-prod-s3"
+    },
+    "returns": {
+      "manifest": "s3://prod-reporting/manifests/returns.json",
+      "role_arn": "arn:aws:iam::444455556666:role/quicksight-prod-s3"
+    }
+  },
+  "override_permissions": {
+    "Dashboards": [{
+      "DashboardIds": ["operations"],
+      "Permissions": {
+        "Principals": ["arn:aws:quicksight:us-east-1:444455556666:group/default/prod-readers"],
+        "Actions": ["quicksight:DescribeDashboard", "quicksight:ListDashboardVersions", "quicksight:QueryDashboard"]
+      }
+    }]
   }
 }

@@ -13,7 +13,7 @@ verify use the AWS credential chain or named profiles. Plan works offline.
 Install from the GitHub release assets.
 
 ```sh
-python -m pip install https://github.com/Kishanr7/quicksight-object-migration/releases/download/v0.2.0/quicksight_object_migration-0.2.0-py3-none-any.whl
+python -m pip install https://github.com/Kishanr7/quicksight-object-migration/releases/download/v0.3.0/quicksight_object_migration-0.3.0-py3-none-any.whl
 ```
 
 ## Promote a dashboard
@@ -21,6 +21,8 @@ python -m pip install https://github.com/Kishanr7/quicksight-object-migration/re
 Copy [examples/migration.json](examples/migration.json) to `migration.json`.
 Set the source and target accounts, regions, profiles, and source dashboard
 IDs. Map each source data source ID to its exact target manifest URI.
+See [Cross-account and same-account setup](docs/migration-setup.md) for role
+permissions and examples for QA and production in one account.
 
 ```sh
 qs-migrate export --config migration.json --output dashboards.qs
@@ -43,7 +45,8 @@ the same account and region. A migration can update existing target assets
 whose IDs match.
 
 Apply requests AWS rollback for failed import jobs, then checks the published
-dashboard after a successful import. A binding mismatch fails apply and leaves
+dashboard, configured S3 access roles, and explicit permission overrides.
+A read-back mismatch fails apply and leaves
 the job ID in the output. A successful AWS import with a read-back mismatch
 requires a corrective import. Verify is a read-only recheck.
 
@@ -79,6 +82,8 @@ and [ML-DSA permissions guidance](https://aws.amazon.com/blogs/security/quantum-
   `secret_arn` for a supported credentials override. Both must belong to
   the target account. Configure sharing with optional `override_permissions`
   in AWS `OverridePermissions` format. Exports omit source permissions.
+  The planner checks that the supplied principals belong to the destination
+  and the verifier reads back the grants that the plan explicitly overrides.
 - Rerun apply with the same bundle, plan, and a valid approval to resume or recheck the same
   AWS import job. Plans expire for apply after 13 days, within AWS's 14-day
   job history. Create a fresh plan to start a new import. If export times
@@ -112,9 +117,9 @@ for runtime requirements and handshake verification.
 
 The tool handles S3 manifest-backed dashboards and their bundled dependencies
 through the native Asset Bundle APIs. The planner rejects other data source
-types. The verifier checks published dashboard bindings and manifest
-locations. S3 object contents, SPICE freshness, dashboard visuals, and
-effective user permissions need separate acceptance checks.
+types. Verification checks published bindings, configured roles, and explicit
+grants. S3 object contents, SPICE freshness, dashboard visuals, group membership,
+and inherited access need separate acceptance checks.
 
 ## Development
 

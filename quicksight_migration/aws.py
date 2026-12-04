@@ -23,8 +23,8 @@ from .approval import (
     validate_approval, verify_signature,
 )
 from .model import (
-    BODY_LIMIT, STAGED_LIMIT, Environment, MigrationError, bundle_digest, dataset_links,
-    inspect_bundle_inventory, resource_id, walk_paths,
+    BODY_LIMIT, STAGED_LIMIT, PERMISSION_ASSETS, Environment, MigrationError, bundle_digest, dataset_links,
+    inspect_bundle_inventory, permission_rules, resource_id, walk_paths,
 )
 
 
@@ -207,6 +207,7 @@ def sign_plan(bundle, plan, key_arn, profile, validity):
         raise MigrationError("approval validity must be between 1 and 86400 seconds")
     now = int(time.time())
     check_plan_bundle(bundle, plan, now)
+    permission_rules(plan, Environment.parse(plan["target"], "target"))
     expires = min(now + validity, plan["created_at"] + MAX_PLAN_AGE)
     claims = approval_claims(plan, key_arn, now, expires)
     session = boto3.Session(profile_name=profile, region_name=region)
@@ -220,6 +221,7 @@ def apply_plan(bundle, plan, timeout, interval, *, approval, trusted_key):
     session = connect(target)
     kms = https_client(session, "kms", region_name=key_region(trusted_key))
     verify_signature(kms, claims, signature)
+    permissions = permission_rules(plan, target)
     client = quicksight(session)
     job_id = "qsm-" + plan["plan_id"]
     request = {"AwsAccountId": target.account_id, "AssetBundleImportJobId": job_id}
@@ -242,10 +244,10 @@ def apply_plan(bundle, plan, timeout, interval, *, approval, trusted_key):
             if start_error.response["Error"]["Code"] not in {"ResourceExistsException", "ConflictException"}:
                 raise
     wait_for_job(lambda: client.describe_asset_bundle_import_job(**request), job_id, timeout, interval)
-    return verify_bindings(client, target, plan["expected_bindings"])
+    return verify_deployment(client, target, plan, permissions)
 
 
-def verify_bindings(client, target, expected):
+def verify_bindings(client, target, expected, *, roles=None):
     account = {"AwsAccountId": target.account_id}
     datasets = {}
     sources = {}
@@ -286,7 +288,10 @@ def verify_bindings(client, target, expected):
                     raise MigrationError(f"AWS returned an unexpected data source for {source_id}")
                 if data.get("Status") not in {"CREATION_SUCCESSFUL", "UPDATE_SUCCESSFUL"}:
                     raise MigrationError(f"data source {source_id} is not healthy")
-                location = data.get("DataSourceParameters", {}).get("S3Parameters", {}).get("ManifestFileLocation")
+                s3 = data.get("DataSourceParameters", {}).get("S3Parameters", {})
+                if roles and source_id in roles and s3.get("RoleArn") != roles[source_id]:
+                    raise MigrationError(f"{label}: S3 access role differs from the plan")
+                location = s3.get("ManifestFileLocation")
                 sources[source_id] = (
                     f"s3://{location['Bucket']}/{location['Key']}"
                     if data.get("Type") == "S3" and location and location.get("Bucket") and location.get("Key")
@@ -302,6 +307,38 @@ def verify_bindings(client, target, expected):
     return checked
 
 
+def verify_permissions(client, target, rules):
+    failures = []
+    for (group, asset_id), scopes in sorted(rules.items()):
+        kind, stem, operation = PERMISSION_ASSETS[group]
+        response = getattr(client, operation)(AwsAccountId=target.account_id, **{f"{stem}Id": asset_id})
+        if resource_id(response[f"{stem}Arn"], kind, target) != asset_id:
+            raise MigrationError(f"AWS returned unexpected permissions for {kind} {asset_id}")
+        for scope, expected in sorted(scopes.items()):
+            parent = response.get(scope, {}) if scope == "LinkSharingConfiguration" else response
+            actual = {
+                (grant["Principal"], action)
+                for grant in parent.get("Permissions", []) for action in grant["Actions"]
+            }
+            if actual != expected:
+                missing, extra = len(expected - actual), len(actual - expected)
+                failures.append(f"{kind} {asset_id} {scope}: {missing} missing, {extra} unexpected grants")
+    if failures:
+        raise MigrationError("permission verification failed: " + "; ".join(failures))
+
+
 def verify_plan(plan):
     target = Environment.parse(plan["target"], "target")
-    return verify_bindings(quicksight(connect(target)), target, plan["expected_bindings"])
+    permissions = permission_rules(plan, target)
+    return verify_deployment(quicksight(connect(target)), target, plan, permissions)
+
+
+def verify_deployment(client, target, plan, permissions):
+    roles = {}
+    for override in plan["override_parameters"]["DataSources"]:
+        s3 = override["DataSourceParameters"]["S3Parameters"]
+        if "RoleArn" in s3:
+            roles[override["DataSourceId"]] = s3["RoleArn"]
+    checked = verify_bindings(client, target, plan["expected_bindings"], roles=roles)
+    verify_permissions(client, target, permissions)
+    return checked

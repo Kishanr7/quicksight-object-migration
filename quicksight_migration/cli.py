@@ -91,6 +91,8 @@ def main(argv=None):
             else:
                 checked = verify_plan(plan)
             print(f"Verified {checked} S3 manifest binding(s).")
+            if "override_permissions" in plan:
+                print("Verified the approved QuickSight permission overrides.")
     except ClientError as exc:
         print(f"qs-migrate: AWS {exc.operation_name}: {exc.response['Error']['Code']}", file=sys.stderr)
         return 1

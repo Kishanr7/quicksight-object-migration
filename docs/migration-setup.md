@@ -1,0 +1,92 @@
+# QuickSight migration setup
+
+## Accounts, identities, and data
+
+Enable QuickSight in every account and region used by the migration. Register
+the destination QuickSight users or groups before granting access. Migrations
+deploy dashboard definitions and their bundled dependencies. Prepare the S3
+manifest files and the data they reference separately.
+
+| Identity | Required access |
+| --- | --- |
+| Source export profile | `StartAssetBundleExportJob`, `DescribeAssetBundleExportJob`, and read access to the selected dashboards and the exported dependencies. |
+| Destination deploy profile | `StartAssetBundleImportJob`, `DescribeAssetBundleImportJob`, and the resource-level create, update, describe, and rollback permissions for the imported assets. Grant the relevant `Update*Permissions` and `Describe*Permissions` actions for explicitly reviewed sharing overrides. |
+| Approval and deployment identities | Give the approver `kms:Sign` and the deployer `kms:Verify` for the pinned ML-DSA key. A key in another account requires the KMS key policy and the caller's IAM policy to allow the operation. |
+| Target QuickSight data access role | Trust the QuickSight service. Grant read access to the destination manifest and the objects it lists. Add bucket listing for referenced prefixes if required. The deploy role needs `iam:PassRole` on the approved destination role supplied as `role_arn`. |
+
+Use separate short-lived profiles. The CLI checks the selected export and
+deploy identities with STS. Configure the AWS profiles to assume the roles in
+the respective accounts.
+
+If the destination data lives in another account, the data access role and the
+bucket policy must both allow the S3 reads. For SSE-KMS data, the relevant key
+policy and IAM permissions must allow decryption. The staging bucket for
+imports over 20 MiB belongs to the destination account and region. Grant the
+deployer `s3:PutObject` and `s3:GetObject` on the staging prefix, with the
+additional KMS permissions required by that bucket's encryption and checksum
+configuration.
+
+[QuickSight asset bundle IAM actions](https://docs.aws.amazon.com/quicksight/latest/developerguide/assetbundle-permissions.html)
+· [AWS import troubleshooting](https://repost.aws/knowledge-center/quicksight-troubleshoot-asset-bundle)
+· [Cross-account KMS key policy](https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-modifying-external-accounts.html)
+
+## Cross-account promotion
+
+Start with [the cross-account config](../examples/migration.json). Set the
+source and target account IDs, regions, and profile names. Map each source data
+source ID to the target manifest URI and, when applicable, a destination
+`role_arn`. Use destination-region QuickSight principal ARNs in
+`override_permissions`. Source sharing permissions are excluded from
+tool-created exports. AWS leaves existing asset permissions in place when the
+import supplies neither exported permissions nor overrides.
+
+Export once, then run `plan → sign → apply → verify` for the destination.
+The planner supports grants on dashboards, datasets, data sources, and themes,
+including dashboard link-sharing overrides. Explicit IDs are the destination
+IDs, with any prefix already applied. A single `"*"` selects every bundled
+asset of that type. Use non-overlapping rules for a given grant type.
+
+After import, `apply` and `verify` check the actual manifest, any specified
+S3 access role, and the direct or link-sharing grants in the plan.
+Review group membership and access inherited from folders separately.
+[AWS asset bundle override behavior](https://docs.aws.amazon.com/quicksight/latest/developerguide/assetbundle-import.html#assetbundle-import-permissions)
+
+## Dev, QA, and production in one account
+
+Use the [QA config](../examples/same-account-qa.json) and the
+[production config](../examples/same-account-prod.json). Both start from the
+same unprefixed dev dashboard and reuse the same exported bundle. An import
+into the source account and region requires a nonempty prefix. The examples
+create or update `qa-operations` and `prod-operations`, with separate data
+roles, buckets, and reader groups. A prefix changes asset IDs. Scope each
+deployment profile to its own assets and data role to isolate environments.
+
+```sh
+qs-migrate export --config examples/same-account-qa.json --output dev.qs
+qs-migrate plan --config examples/same-account-qa.json --bundle dev.qs --output qa.plan.json
+qs-migrate sign --plan qa.plan.json --bundle dev.qs --signer-profile qs-approver \
+  --key-arn "$QA_APPROVAL_KEY_ARN" --output qa.approval.json
+qs-migrate apply --plan qa.plan.json --bundle dev.qs --approval qa.approval.json \
+  --trusted-key-arn "$QA_APPROVAL_KEY_ARN"
+qs-migrate verify --plan qa.plan.json
+
+qs-migrate plan --config examples/same-account-prod.json --bundle dev.qs --output prod.plan.json
+qs-migrate sign --plan prod.plan.json --bundle dev.qs --signer-profile qs-approver \
+  --key-arn "$PROD_APPROVAL_KEY_ARN" --output prod.approval.json
+qs-migrate apply --plan prod.plan.json --bundle dev.qs --approval prod.approval.json \
+  --trusted-key-arn "$PROD_APPROVAL_KEY_ARN"
+qs-migrate verify --plan prod.plan.json
+```
+
+Run the production plan after QA passes. Re-exporting the QA asset changes the
+source IDs to `qa-*`. The AWS import prefix is additive, so promoting that new
+export with `prod-` would produce `prod-qa-*` IDs.
+
+## Live sandbox acceptance
+
+Use an S3-backed test dashboard with harmless data and two QuickSight-enabled
+sandbox accounts. Run the cross-account case first. Then use separate dev, QA,
+and production prefixes in one sandbox account. Confirm the published
+dashboard queries the destination data as a viewer, QA still has its QA binding
+after production deployment, and each environment has its intended direct
+grants. Check existing destination assets before reusing their IDs.

@@ -15,9 +15,11 @@ import boto3
 from botocore.stub import ANY, Stubber
 
 from quicksight_migration.approval import approval_claims
-from quicksight_migration.aws import apply_plan, connect, import_source, verify_bindings, wait_for_job
+from quicksight_migration.aws import apply_plan, connect, import_source, verify_bindings, verify_permissions, wait_for_job
 from quicksight_migration.cli import main
-from quicksight_migration.model import Environment, MigrationError, build_plan, config_from, load_plan, plan_digest
+from quicksight_migration.model import (
+    Environment, MigrationError, build_plan, config_from, load_plan, permission_rules, plan_digest,
+)
 
 
 SOURCE = "111122223333"
@@ -47,19 +49,19 @@ def aws_client(service):
     )
 
 
-def fixture_assets():
+def fixture_assets(account=SOURCE):
     return {
         "dashboard/operations": {
             "dashboardId": "operations",
-            "definition": {"dataSetIdentifierDeclarations": [{"dataSetArn": arn("dataset", "sales")}]},
+            "definition": {"dataSetIdentifierDeclarations": [{"dataSetArn": arn("dataset", "sales", account)}]},
         },
         "dataset/sales": {
             "dataSetId": "sales",
-            "logicalTableMap": {"joined": {"source": {"dataSetArn": arn("dataset", "base")}}},
+            "logicalTableMap": {"joined": {"source": {"dataSetArn": arn("dataset", "base", account)}}},
         },
         "dataset/base": {
             "dataSetId": "base",
-            "physicalTableMap": {"csv": {"s3Source": {"dataSourceArn": arn("datasource", "sales")}}},
+            "physicalTableMap": {"csv": {"s3Source": {"dataSourceArn": arn("datasource", "sales", account)}}},
         },
         "datasource/sales": {
             "dataSourceId": "sales",
@@ -297,6 +299,77 @@ class MigrationTests(unittest.TestCase):
         self.config["target"]["account_id"] = SOURCE
         self.write_config()
         with self.assertRaisesRegex(MigrationError, "require a target prefix"):
+            self.plan()
+
+    def test_wrong_permission_asset_and_source_role_are_rejected(self):
+        grant = {
+            "DashboardIds": ["operations"],
+            "Permissions": {
+                "Principals": [arn("group", "default/prod-readers", TARGET)],
+                "Actions": ["quicksight:DescribeDashboard"],
+            },
+        }
+        self.config["prefix"] = "prod-"
+        self.config["override_permissions"] = {"Dashboards": [grant]}
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "including any prefix"):
+            self.plan()
+
+        for role in (f"arn:aws:iam::{SOURCE}:role/quick-dev", f"arn:aws:iam::{TARGET}:user/quick-prod"):
+            with self.subTest(role=role):
+                self.config["bindings"]["sales"]["role_arn"] = role
+                self.write_config()
+                with self.assertRaisesRegex(MigrationError, "role_arn for sales"):
+                    self.plan()
+
+    def test_verified_theme_grants_and_dashboard_link_sharing_use_native_api_shapes(self):
+        assets = fixture_assets()
+        assets["theme/custom"] = {"resourceType": "theme"}
+        self.write_bundle(assets)
+        namespace = arn("namespace", "default", TARGET)
+        group = arn("group", "default/maintainers", TARGET)
+        self.config["override_permissions"] = {
+            "Dashboards": [{
+                "DashboardIds": ["operations"],
+                "LinkSharingConfiguration": {"Permissions": {
+                    "Principals": [namespace], "Actions": ["quicksight:QueryDashboard"],
+                }},
+            }],
+            "Themes": [{
+                "ThemeIds": ["custom"],
+                "Permissions": {"Principals": [group], "Actions": ["quicksight:DescribeTheme", "quicksight:ListThemeVersions"]},
+            }],
+        }
+        self.write_config()
+        target = Environment(TARGET, REGION)
+        rules = permission_rules(self.plan(), target)
+        client = aws_client("quicksight")
+        with Stubber(client) as stub:
+            stub.add_response("describe_dashboard_permissions", {
+                "DashboardArn": arn("dashboard", "operations", TARGET),
+                "LinkSharingConfiguration": {"Permissions": [
+                    {"Principal": namespace, "Actions": ["quicksight:QueryDashboard"]},
+                ]},
+            }, {"AwsAccountId": TARGET, "DashboardId": "operations"})
+            stub.add_response("describe_theme_permissions", {
+                "ThemeArn": arn("theme", "custom", TARGET),
+                "Permissions": [{"Principal": group, "Actions": ["quicksight:ListThemeVersions", "quicksight:DescribeTheme"]}],
+            }, {"AwsAccountId": TARGET, "ThemeId": "custom"})
+            verify_permissions(client, target, rules)
+            stub.assert_no_pending_responses()
+
+    def test_overlapping_permission_rules_require_an_unambiguous_plan(self):
+        grant = {
+            "Permissions": {
+                "Principals": [arn("group", "default/prod-readers", TARGET)],
+                "Actions": ["quicksight:DescribeDashboard"],
+            },
+        }
+        self.config["override_permissions"] = {"Dashboards": [
+            {**grant, "DashboardIds": ["*"]}, {**grant, "DashboardIds": ["operations"]},
+        ]}
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "overlapping permission rules for dashboard operations"):
             self.plan()
 
     def test_foreign_source_arn_is_rejected_offline(self):

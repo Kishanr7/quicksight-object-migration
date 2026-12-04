@@ -24,9 +24,27 @@ from test_migration import DEV, KEY, PROD, REGION, SOURCE, TARGET, TRUSTED_KEY, 
 
 SOURCE_KEY = "QSLOCALTESTSOURCE"
 TARGET_KEY = "QSLOCALTESTTARGET"
+QA_KEY = "QSLOCALTESTQA"
 APPROVER_KEY = "QSLOCALTESTAPPROVER"
 APPROVER = "777788889999"
 STAGING_BUCKET = "destination-staging"
+QA_APPROVAL_KEY = TRUSTED_KEY[:-1] + "9"
+VIEWER_ACTIONS = ["quicksight:DescribeDashboard", "quicksight:ListDashboardVersions", "quicksight:QueryDashboard"]
+SANDBOX_RESOURCES = {
+    "dashboards": ("Dashboards", "Dashboard", "dashboard", {"operations"}),
+    "data-sets": ("DataSets", "DataSet", "dataset", {"sales", "base"}),
+    "data-sources": ("DataSources", "DataSource", "datasource", {"sales"}),
+}
+
+
+def dashboard_access(asset, group, account=TARGET):
+    return {"Dashboards": [{
+        "DashboardIds": [asset],
+        "Permissions": {
+            "Principals": [arn("group", f"default/{group}", account)],
+            "Actions": VIEWER_ACTIONS,
+        },
+    }]}
 
 
 def openssl_path():
@@ -58,6 +76,10 @@ class Sandbox(ThreadingHTTPServer):
         self.drift = None
         self.download_error = False
         self.download_redirect = None
+        self.source_account = SOURCE
+        self.permission_drift = False
+        self.deploy_prefixes = {TARGET_KEY: ""}
+        self.approval_keys = {TRUSTED_KEY: TARGET_KEY}
 
     def calls(self, name):
         return [payload for operation, payload in self.operations if operation == name]
@@ -88,24 +110,28 @@ class Handler(BaseHTTPRequestHandler):
     def read_body(self):
         return self.rfile.read(int(self.headers.get("Content-Length", "0")))
 
-    def identity(self):
+    def role_key(self):
         match = re.search(r"Credential=([^/]+)/", self.headers.get("Authorization", ""))
-        if match:
-            return {SOURCE_KEY: SOURCE, TARGET_KEY: TARGET, APPROVER_KEY: APPROVER}.get(match[1])
+        return match[1] if match else None
 
-    def kms(self, operation, account, payload):
-        if payload.get("KeyId") != TRUSTED_KEY or payload.get("SigningAlgorithm") != "ML_DSA_SHAKE_256":
+    def identity(self):
+        accounts = {SOURCE_KEY: self.server.source_account, TARGET_KEY: TARGET, QA_KEY: TARGET, APPROVER_KEY: APPROVER}
+        return accounts.get(self.role_key())
+
+    def kms(self, operation, payload):
+        key_id = payload.get("KeyId")
+        if key_id not in self.server.approval_keys or payload.get("SigningAlgorithm") != "ML_DSA_SHAKE_256":
             return self.kms_error("ValidationException")
         if payload.get("MessageType") != "RAW":
             return self.kms_error("ValidationException")
         message = base64.b64decode(payload["Message"], validate=True)
         # Deterministic stand-in for KMS. Real signature algorithm tests use OpenSSL.
         signature = (hmac.digest(b"wire test only", message, "sha256") * 104)[:3309]
-        response = {"KeyId": TRUSTED_KEY, "SigningAlgorithm": "ML_DSA_SHAKE_256"}
-        if operation == "TrentService.Sign" and account == APPROVER:
+        response = {"KeyId": key_id, "SigningAlgorithm": "ML_DSA_SHAKE_256"}
+        if operation == "TrentService.Sign" and self.role_key() == APPROVER_KEY:
             self.server.operations.append(("kms-sign", json.loads(message)))
             return self.respond({**response, "Signature": base64.b64encode(signature).decode("ascii")})
-        if operation == "TrentService.Verify" and account == TARGET:
+        if operation == "TrentService.Verify" and self.role_key() == self.server.approval_keys[key_id]:
             self.server.operations.append(("kms-verify", json.loads(message)))
             submitted = base64.b64decode(payload["Signature"], validate=True)
             if not hmac.compare_digest(signature, submitted):
@@ -121,7 +147,7 @@ class Handler(BaseHTTPRequestHandler):
         account = self.identity()
         operation = self.headers.get("X-Amz-Target", "")
         if path == "/" and operation.startswith("TrentService."):
-            return self.kms(operation, account, json.loads(self.read_body()))
+            return self.kms(operation, json.loads(self.read_body()))
         if path == "/" and account:
             if b"Action=GetCallerIdentity" not in self.read_body():
                 return self.error("InvalidAction", 400)
@@ -133,11 +159,16 @@ class Handler(BaseHTTPRequestHandler):
                 "<UserId>TEST</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>"
             ).encode(), headers={"Content-Type": "text/xml"})
         payload = json.loads(self.read_body())
-        if path == f"/accounts/{SOURCE}/asset-bundle-export-jobs/export" and account == SOURCE:
+        if path == f"/accounts/{self.server.source_account}/asset-bundle-export-jobs/export" and self.role_key() == SOURCE_KEY:
             self.server.operations.append(("export", payload))
             self.server.exports[payload["AssetBundleExportJobId"]] = payload
             return self.respond({})
-        if path == f"/accounts/{TARGET}/asset-bundle-import-jobs/import" and account == TARGET:
+        if (path == f"/accounts/{TARGET}/asset-bundle-import-jobs/import"
+                and self.role_key() in self.server.deploy_prefixes):
+            required_prefix = self.server.deploy_prefixes[self.role_key()]
+            prefix = payload["OverrideParameters"].get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources")
+            if required_prefix and prefix != required_prefix:
+                return self.error("AccessDeniedException", 403)
             self.server.operations.append(("import", payload))
             if self.server.import_error:
                 return self.error(*self.server.import_error)
@@ -155,7 +186,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         path = urlsplit(self.path).path
-        if self.identity() != TARGET or not path.startswith(f"/{STAGING_BUCKET}/qs-migrate/"):
+        if self.role_key() != TARGET_KEY or not path.startswith(f"/{STAGING_BUCKET}/qs-migrate/"):
             return self.error("AccessDenied", 403)
         if self.headers.get("x-amz-expected-bucket-owner") != TARGET or self.headers.get("If-None-Match") != "*":
             return self.error("InvalidRequest", 400)
@@ -174,7 +205,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_HEAD(self):
         key = urlsplit(self.path).path.removeprefix(f"/{STAGING_BUCKET}/")
-        if self.identity() != TARGET or key not in self.server.objects:
+        if self.role_key() != TARGET_KEY or key not in self.server.objects:
             return self.respond(b"", 404)
         self.server.operations.append(("stage-head", key))
         body = self.server.objects[key]
@@ -183,9 +214,33 @@ class Handler(BaseHTTPRequestHandler):
             "x-amz-checksum-sha256": base64.b64encode(hashlib.sha256(body).digest()).decode(),
         })
 
+    def read_permissions(self, resource, asset_id, job):
+        group, stem, kind, _ = SANDBOX_RESOURCES[resource]
+        result = {f"{stem}Arn": arn(kind, asset_id, TARGET), "Permissions": []}
+        for rule in job.get("OverridePermissions", {}).get(group, []):
+            ids = rule[f"{stem}Ids"]
+            if ids != ["*"] and asset_id not in ids:
+                continue
+            if "Permissions" in rule:
+                grant = rule["Permissions"]
+                result["Permissions"].extend(
+                    {"Principal": principal, "Actions": grant["Actions"]} for principal in grant["Principals"]
+                )
+            if "LinkSharingConfiguration" in rule:
+                grant = rule["LinkSharingConfiguration"].get("Permissions", {})
+                result["LinkSharingConfiguration"] = {"Permissions": [
+                    {"Principal": principal, "Actions": grant["Actions"]}
+                    for principal in grant.get("Principals", [])
+                ]}
+        if self.server.permission_drift and resource == "dashboards":
+            result["Permissions"].append({
+                "Principal": arn("group", "default/unreviewed", TARGET), "Actions": ["quicksight:QueryDashboard"],
+            })
+        self.server.operations.append((f"{resource}-permissions", asset_id))
+        return self.respond(result)
+
     def do_GET(self):
         path = urlsplit(self.path).path
-        account = self.identity()
         if path == "/download.qs":
             self.server.operations.append(("download", None))
             if self.server.download_error:
@@ -193,25 +248,41 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.download_redirect:
                 return self.respond(b"", 302, {"Location": self.server.download_redirect})
             return self.respond(self.server.bundle, headers={"Content-Type": "application/zip"})
-        if path.startswith(f"/accounts/{SOURCE}/asset-bundle-export-jobs/") and account == SOURCE:
+        if (path.startswith(f"/accounts/{self.server.source_account}/asset-bundle-export-jobs/")
+                and self.role_key() == SOURCE_KEY):
             job = self.server.exports.get(path.rsplit("/", 1)[-1])
             if job is None:
                 return self.error("ResourceNotFoundException", 404)
             return self.respond({**job, "JobStatus": "SUCCESSFUL", "DownloadUrl": self.server.endpoint + "/download.qs"})
-        if not path.startswith(f"/accounts/{TARGET}/") or account != TARGET:
+        if not path.startswith(f"/accounts/{TARGET}/") or self.role_key() not in self.server.deploy_prefixes:
             return self.error("AccessDeniedException", 403)
         resource, _, asset_id = path.removeprefix(f"/accounts/{TARGET}/").partition("/")
+        required_prefix = self.server.deploy_prefixes[self.role_key()]
         if resource == "asset-bundle-import-jobs":
-            if asset_id not in self.server.imports:
+            job = self.server.imports.get(asset_id)
+            if job is None:
                 return self.error("ResourceNotFoundException", 404)
+            prefix = job["OverrideParameters"].get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources")
+            if required_prefix and prefix != required_prefix:
+                return self.error("AccessDeniedException", 403)
             status = self.server.outcomes[0]
             if len(self.server.outcomes) > 1:
                 self.server.outcomes.pop(0)
             return self.respond({"JobStatus": status})
-        if not self.server.imports:
+        asset_id, _, suffix = asset_id.partition("/")
+        if required_prefix and not asset_id.startswith(required_prefix):
+            return self.error("AccessDeniedException", 403)
+        if resource not in SANDBOX_RESOURCES:
             return self.error("ResourceNotFoundException", 404)
-        latest = next(reversed(self.server.imports.values()))["OverrideParameters"]
-        prefix = latest.get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources", "")
+        for job in reversed(self.server.imports.values()):
+            latest = job["OverrideParameters"]
+            prefix = latest.get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources", "")
+            if asset_id in {prefix + name for name in SANDBOX_RESOURCES[resource][3]}:
+                break
+        else:
+            return self.error("ResourceNotFoundException", 404)
+        if suffix == "permissions":
+            return self.read_permissions(resource, asset_id, job)
         self.server.operations.append((resource, asset_id))
         if resource == "dashboards":
             dataset_account = SOURCE if self.server.drift == "foreign" else TARGET
@@ -230,13 +301,17 @@ class Handler(BaseHTTPRequestHandler):
                 }}}
             return self.respond({"DataSet": data})
         if resource == "data-sources":
-            location = latest["DataSources"][0]["DataSourceParameters"]["S3Parameters"]["ManifestFileLocation"].copy()
+            params = latest["DataSources"][0]["DataSourceParameters"]["S3Parameters"]
+            location = params["ManifestFileLocation"].copy()
             if self.server.drift == "manifest":
                 location["Bucket"] = DEV
             return self.respond({"DataSource": {
                 "Arn": arn("datasource", asset_id, TARGET), "Type": "S3",
                 "Status": "UPDATE_FAILED" if self.server.drift == "source" else "UPDATE_SUCCESSFUL",
-                "DataSourceParameters": {"S3Parameters": {"ManifestFileLocation": location}},
+                "DataSourceParameters": {"S3Parameters": {
+                    **params, "ManifestFileLocation": location,
+                    **({"RoleArn": f"arn:aws:iam::{TARGET}:role/wrong"} if self.server.drift == "data-role" else {}),
+                }},
             }})
         return self.error("ResourceNotFoundException", 404)
 
@@ -269,6 +344,7 @@ class WireTests(unittest.TestCase):
         credentials.write_text(
             f"[test-source]\naws_access_key_id={SOURCE_KEY}\naws_secret_access_key=local-source-secret\n"
             f"[test-target]\naws_access_key_id={TARGET_KEY}\naws_secret_access_key=local-target-secret\n"
+            f"[test-qa]\naws_access_key_id={QA_KEY}\naws_secret_access_key=local-qa-secret\n"
             f"[test-approver]\naws_access_key_id={APPROVER_KEY}\naws_secret_access_key=local-approver-secret\n",
             encoding="ascii",
         )
@@ -326,9 +402,9 @@ class WireTests(unittest.TestCase):
         return self.run_cli("plan", "--config", self.config, "--bundle", self.bundle,
                             "--output", self.plan, fail=fail)
 
-    def sign(self, profile="test-approver", fail=None):
+    def sign(self, profile="test-approver", fail=None, *, key=TRUSTED_KEY):
         return self.run_cli(
-            "sign", "--plan", self.plan, "--bundle", self.bundle, "--key-arn", TRUSTED_KEY,
+            "sign", "--plan", self.plan, "--bundle", self.bundle, "--key-arn", key,
             "--signer-profile", profile, "--output", self.approval, fail=fail,
         )
 
@@ -346,6 +422,19 @@ class WireTests(unittest.TestCase):
         self.settings["prefix"] = "prod-"
         self.settings["bindings"]["sales"]["role_arn"] = f"arn:aws:iam::{TARGET}:role/quick-access"
         self.settings["bindings"]["sales"]["secret_arn"] = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:fixture"
+        self.settings["override_permissions"] = dashboard_access("prod-operations", "prod-readers")
+        self.settings["override_permissions"]["DataSets"] = [{
+            "DataSetIds": ["*"], "Permissions": {
+                "Principals": [arn("group", "default/prod-authors", TARGET)],
+                "Actions": ["quicksight:DescribeDataSet", "quicksight:PassDataSet"],
+            },
+        }]
+        self.settings["override_permissions"]["DataSources"] = [{
+            "DataSourceIds": ["prod-sales"], "Permissions": {
+                "Principals": [arn("group", "default/prod-authors", TARGET)],
+                "Actions": ["quicksight:DescribeDataSource", "quicksight:PassDataSource"],
+            },
+        }]
         self.prepare()
         self.export()
         self.assertEqual(self.bundle.read_bytes(), self.server.bundle)
@@ -361,9 +450,106 @@ class WireTests(unittest.TestCase):
         self.assertEqual(request["OverrideParameters"]["DataSources"][0]["DataSourceId"], "prod-sales")
         self.assertEqual(request["OverrideParameters"]["DataSources"][0]["Credentials"]["SecretArn"],
                          self.settings["bindings"]["sales"]["secret_arn"])
+        self.assertEqual(request["OverridePermissions"], self.settings["override_permissions"])
         self.assertEqual(self.server.calls("dashboards"), ["prod-operations"] * 3)
+        self.assertEqual(self.server.calls("dashboards-permissions"), ["prod-operations"] * 3)
+        self.assertEqual(self.server.calls("data-sets-permissions"), ["prod-base", "prod-sales"] * 3)
+        self.assertEqual(self.server.calls("data-sources-permissions"), ["prod-sales"] * 3)
         self.assertEqual(len(self.server.calls("kms-sign")), 1)
         self.assertEqual(len(self.server.calls("kms-verify")), 2)
+
+    def test_same_account_promotes_one_dev_bundle_into_qa_and_prod(self):
+        self.server.source_account = TARGET
+        self.server.deploy_prefixes = {QA_KEY: "qa-", TARGET_KEY: "prod-"}
+        self.server.approval_keys[QA_APPROVAL_KEY] = QA_KEY
+        self.settings["source"]["account_id"] = TARGET
+        self.settings["target"]["profile"] = "test-qa"
+        self.settings["prefix"] = "qa-"
+        self.settings["bindings"]["sales"] = {
+            "manifest": f"s3://qa-reporting/{KEY}",
+            "role_arn": f"arn:aws:iam::{TARGET}:role/quick-qa",
+        }
+        self.settings["override_permissions"] = dashboard_access("qa-operations", "qa-readers")
+        self.prepare(assets=fixture_assets(TARGET))
+        self.export()
+        self.plan_bundle()
+        self.sign(key=QA_APPROVAL_KEY)
+        self.apply(key=QA_APPROVAL_KEY)
+        qa_plan = self.plan
+        self.plan = self.root / "prod.plan.json"
+        self.approval = self.root / "prod.approval.json"
+        self.settings["target"]["profile"] = "test-target"
+        self.settings["prefix"] = "prod-"
+        self.settings["bindings"]["sales"] = {
+            "manifest": f"s3://{PROD}/{KEY}",
+            "role_arn": f"arn:aws:iam::{TARGET}:role/quick-prod",
+        }
+        self.settings["override_permissions"] = dashboard_access("prod-operations", "prod-readers")
+        self.config.write_text(json.dumps(self.settings), encoding="utf-8")
+        self.plan_bundle()
+        self.sign()
+        self.apply()
+        self.run_cli("verify", "--plan", qa_plan)
+        self.run_cli("verify", "--plan", self.plan)
+
+        requests = self.server.calls("import")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual({entry["OverrideParameters"]["DataSources"][0]["DataSourceId"] for entry in requests},
+                         {"qa-sales", "prod-sales"})
+        self.assertEqual(self.server.calls("dashboards"), ["qa-operations", "prod-operations"] * 2)
+        self.assertEqual(self.server.calls("dashboards-permissions"), ["qa-operations", "prod-operations"] * 2)
+        self.assertEqual(len(self.server.calls("export")), 1)
+        self.assertTrue(all(base64.b64decode(entry["AssetBundleImportSource"]["Body"]) == self.server.bundle
+                            for entry in requests))
+
+    def test_same_account_qa_role_cannot_import_prod_even_after_approval(self):
+        self.server.source_account = TARGET
+        self.server.deploy_prefixes = {QA_KEY: "qa-", TARGET_KEY: "prod-"}
+        self.server.approval_keys[QA_APPROVAL_KEY] = QA_KEY
+        self.settings["source"]["account_id"] = TARGET
+        self.settings["target"]["profile"] = "test-qa"
+        self.settings["prefix"] = "prod-"
+        self.prepare(assets=fixture_assets(TARGET))
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle()
+        self.sign(key=QA_APPROVAL_KEY)
+        self.apply(key=QA_APPROVAL_KEY, fail="AccessDeniedException")
+        self.assertEqual(len(self.server.calls("kms-verify")), 1)
+        self.assertFalse(self.server.calls("import"))
+
+    def test_source_role_in_same_account_cannot_verify_or_import(self):
+        self.server.source_account = TARGET
+        self.settings["source"]["account_id"] = TARGET
+        self.settings["target"]["profile"] = "test-source"
+        self.settings["prefix"] = "qa-"
+        self.prepare(assets=fixture_assets(TARGET))
+        self.generate_plan()
+        self.apply(fail="AccessDeniedException")
+        self.assertEqual(self.server.calls("identity"), [TARGET])
+        self.assertFalse(self.server.calls("import"))
+
+    def test_cross_account_source_principal_is_rejected_at_plan_time(self):
+        self.settings["override_permissions"] = dashboard_access("operations", "dev-readers", SOURCE)
+        self.prepare()
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle(fail="permission principals must be QuickSight ARNs")
+        self.assertFalse(self.server.operations)
+
+    def test_verify_rejects_unapproved_dashboard_grant_after_successful_import(self):
+        self.settings["override_permissions"] = dashboard_access("operations", "prod-readers")
+        self.prepare()
+        self.generate_plan()
+        self.server.permission_drift = True
+        self.apply(fail="0 missing, 1 unexpected grants")
+        self.assertEqual(self.server.calls("dashboards-permissions"), ["operations"])
+        self.assertEqual(len(self.server.calls("import")), 1)
+
+    def test_verify_rejects_data_role_drift(self):
+        self.settings["bindings"]["sales"]["role_arn"] = f"arn:aws:iam::{TARGET}:role/quick-prod"
+        self.prepare()
+        self.generate_plan()
+        self.server.drift = "data-role"
+        self.apply(fail="S3 access role differs from the plan")
 
     def test_expired_download_can_resume_without_reexporting(self):
         self.prepare()

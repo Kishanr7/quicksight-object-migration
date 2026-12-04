@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quicksight-object-migration"
-version = "0.2.0"
+version = "0.3.0"
 description = "Plan, apply and verify QuickSight S3-backed dashboard promotions"
 readme = "README.md"
 requires-python = ">=3.10"
