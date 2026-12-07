@@ -5,11 +5,12 @@ import io
 import json
 import tempfile
 import time
+import tracemalloc
 import unittest
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, patch
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import boto3
 from botocore.stub import ANY, Stubber
@@ -17,6 +18,7 @@ from botocore.stub import ANY, Stubber
 from quicksight_migration.approval import approval_claims
 from quicksight_migration.aws import apply_plan, connect, import_source, verify_bindings, verify_permissions, wait_for_job
 from quicksight_migration.cli import main
+from quicksight_migration.preflight import MAX_MEMBER_BYTES
 from quicksight_migration.model import (
     Environment, MigrationError, build_plan, config_from, load_plan, permission_rules, plan_digest,
 )
@@ -591,3 +593,70 @@ class PackagingTests(unittest.TestCase):
         for module in Path(preflight.__file__).parent.glob("*.py"):
             with self.subTest(module=module.name):
                 self.assertNotRegex(module.read_text(encoding="utf-8"), r"(?m)^\s*(from|import) qs_preflight\b")
+
+
+class BundleLimitTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.bundle = self.root / "export.qs"
+        self.config_path = self.root / "migration.json"
+        self.config_path.write_text(json.dumps({
+            "source": {"account_id": SOURCE, "region": REGION},
+            "target": {"account_id": TARGET, "region": REGION},
+            "dashboard_ids": ["operations"],
+            "bindings": {"sales": {"manifest": f"s3://{PROD}/{KEY}"}},
+        }), encoding="utf-8")
+
+    def write_bundle(self, assets, extra=()):
+        with ZipFile(self.bundle, "w", ZIP_DEFLATED) as archive:
+            for name, document in assets.items():
+                archive.writestr(f"{name}.json", json.dumps(document))
+            for name, data in extra:
+                archive.writestr(name, data)
+
+    def test_a_small_archive_that_expands_too_far_is_rejected_before_parsing(self):
+        assets = fixture_assets()
+        assets["dataset/base"]["padding"] = "A" * (MAX_MEMBER_BYTES + 1)
+        self.write_bundle(assets)
+        self.assertLess(self.bundle.stat().st_size, 1024 * 1024)
+        tracemalloc.start()
+        try:
+            with self.assertRaisesRegex(ValueError, "dataset/base.json expands past 64 MiB"):
+                build_plan(self.bundle, config_from(self.config_path))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 16 * 1024 * 1024)
+
+    def test_total_expanded_size_and_file_count_are_capped(self):
+        self.write_bundle(fixture_assets(), [(f"theme/t{i}.json", "{}") for i in range(3)])
+        with patch("quicksight_migration.preflight.MAX_EXPANDED_BYTES", 100):
+            with self.assertRaisesRegex(ValueError, "bundle expands past"):
+                build_plan(self.bundle, config_from(self.config_path))
+        with patch("quicksight_migration.preflight.MAX_MEMBERS", 5):
+            with self.assertRaisesRegex(ValueError, "more than 5 files"):
+                build_plan(self.bundle, config_from(self.config_path))
+        build_plan(self.bundle, config_from(self.config_path))
+
+    def test_oversized_bundle_exits_cleanly_from_the_cli(self):
+        with ZipFile(self.bundle, "w", ZIP_DEFLATED) as archive:
+            archive.writestr("dashboard/operations.json", " " * (MAX_MEMBER_BYTES + 1))
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            code = main(["plan", "--config", str(self.config_path), "--bundle", str(self.bundle),
+                         "--output", str(self.root / "plan.json")])
+        self.assertEqual(code, 1)
+        self.assertIn("expands past", errors.getvalue())
+        self.assertFalse((self.root / "plan.json").exists())
+
+
+class VersionTests(unittest.TestCase):
+    def test_version_flag_reports_the_installed_package(self):
+        from importlib.metadata import version
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as exit_:
+            main(["--version"])
+        self.assertEqual(exit_.exception.code, 0)
+        self.assertEqual(output.getvalue().strip(), f"qs-migrate {version('quicksight-object-migration')}")
