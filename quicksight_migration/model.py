@@ -6,9 +6,8 @@ import re
 import secrets
 import time
 from dataclasses import dataclass
-from zipfile import ZipFile
 
-from .preflight import check_bundle, load_bundle, references, unique_fields
+from .preflight import check_bundle, load_bundle, open_bundle, references, unique_fields
 
 
 BODY_LIMIT = 20 * 1024 * 1024
@@ -201,7 +200,7 @@ def inspect_bundle_inventory(bundle, selected_datasets):
     """Reject unreviewed datasets and embedded permissions in any bundle asset."""
     inventory = []
     dataset_entries = set()
-    with ZipFile(bundle) as archive:
+    with open_bundle(bundle) as archive:
         for member in archive.infolist():
             if member.is_dir():
                 continue

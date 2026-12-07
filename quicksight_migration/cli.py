@@ -3,6 +3,7 @@
 import argparse
 import json
 import sys
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -23,8 +24,16 @@ def positive_seconds(value):
     return seconds
 
 
+def package_version():
+    try:
+        return version("quicksight-object-migration")
+    except PackageNotFoundError:
+        return "unknown"
+
+
 def parser():
-    root = argparse.ArgumentParser(description=__doc__)
+    root = argparse.ArgumentParser(prog="qs-migrate", description=__doc__)
+    root.add_argument("--version", action="version", version=f"%(prog)s {package_version()}")
     commands = root.add_subparsers(dest="command", required=True)
     export = commands.add_parser("export", help="export dashboards with dependencies")
     export.add_argument("--config", required=True, type=Path)

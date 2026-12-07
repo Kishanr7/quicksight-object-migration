@@ -10,18 +10,17 @@ to verify its S3 manifest bindings.
 Requires Python 3.10 or newer. The wheel installs the AWS SDK and includes
 the offline bundle checks from qs-preflight. Export, apply, and
 verify use the AWS credential chain or named profiles. Plan works offline.
-Install from the GitHub release assets.
 
 ```sh
-python -m pip install https://github.com/Kishanr7/quicksight-object-migration/releases/download/v0.3.0/quicksight_object_migration-0.3.0-py3-none-any.whl
+python -m pip install quicksight-object-migration
 ```
 
 ## Promote a dashboard
 
-Copy [examples/migration.json](examples/migration.json) to `migration.json`.
+Copy [examples/migration.json](https://github.com/Kishanr7/quicksight-object-migration/blob/main/examples/migration.json) to `migration.json`.
 Set the source and target accounts, regions, profiles, and source dashboard
 IDs. Map each source data source ID to its exact target manifest URI.
-See [Cross-account and same-account setup](docs/migration-setup.md) for role
+See [Cross-account and same-account setup](https://github.com/Kishanr7/quicksight-object-migration/blob/main/docs/migration-setup.md) for role
 permissions and examples for QA and production in one account.
 
 ```sh

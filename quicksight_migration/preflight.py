@@ -9,6 +9,33 @@ import json
 from pathlib import PurePosixPath
 from zipfile import ZipFile
 
+# Expansion limits for bundle contents. zipfile stops reading a member at its
+# declared size and fails the CRC check if the data runs longer, so checking
+# declared sizes bounds what json.load can read.
+MAX_MEMBERS = 10_000
+MAX_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_EXPANDED_BYTES = 1024 * 1024 * 1024
+
+
+def open_bundle(path):
+    """Open a bundle archive after checking its expanded size and file count."""
+    archive = ZipFile(path)
+    try:
+        members = archive.infolist()
+        if len(members) > MAX_MEMBERS:
+            raise ValueError(f"bundle contains more than {MAX_MEMBERS} files")
+        total = 0
+        for member in members:
+            if member.file_size > MAX_MEMBER_BYTES:
+                raise ValueError(f"{member.filename} expands past {MAX_MEMBER_BYTES // 2**20} MiB")
+            total += member.file_size
+        if total > MAX_EXPANDED_BYTES:
+            raise ValueError(f"bundle expands past {MAX_EXPANDED_BYTES // 2**20} MiB")
+    except BaseException:
+        archive.close()
+        raise
+    return archive
+
 
 def object_value(value, label):
     if not isinstance(value, dict):
@@ -28,7 +55,7 @@ def unique_fields(pairs):
 def load_bundle(path):
     assets = {"dashboard": {}, "dataset": {}, "datasource": {}}
     id_fields = {"dashboard": "dashboardId", "dataset": "dataSetId", "datasource": "dataSourceId"}
-    with ZipFile(path) as archive:
+    with open_bundle(path) as archive:
         for member in archive.infolist():
             entry = PurePosixPath(member.filename)
             if len(entry.parts) != 2 or entry.suffix != ".json":

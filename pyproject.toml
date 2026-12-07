@@ -4,15 +4,39 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quicksight-object-migration"
-version = "0.3.0"
+version = "0.4.0"
 description = "Plan, apply and verify QuickSight S3-backed dashboard promotions"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
+authors = [{name = "Kishan Rekhadia"}]
+keywords = ["aws", "quicksight", "dashboard", "migration", "deployment", "ci-cd"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: System :: Systems Administration",
+    "Topic :: Software Development :: Build Tools",
+]
 dependencies = [
     "boto3>=1.40,<2",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Kishanr7/quicksight-object-migration"
+Documentation = "https://github.com/Kishanr7/quicksight-object-migration/blob/main/docs/migration-setup.md"
+Issues = "https://github.com/Kishanr7/quicksight-object-migration/issues"
+Changelog = "https://github.com/Kishanr7/quicksight-object-migration/releases"
 
 [project.scripts]
 qs-migrate = "quicksight_migration.cli:main"
