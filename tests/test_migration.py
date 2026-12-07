@@ -520,3 +520,74 @@ class MigrationTests(unittest.TestCase):
             with self.assertRaisesRegex(MigrationError, "unrelated datasets: extra"):
                 self.apply_approved(load_plan(self.plan_path))
             aws.assert_not_called()
+
+    def identity_region_grant(self, principal):
+        self.config["target"]["region"] = "eu-west-1"
+        self.config["override_permissions"] = {"Dashboards": [{
+            "DashboardIds": ["operations"],
+            "Permissions": {"Principals": [principal], "Actions": ["quicksight:DescribeDashboard"]},
+        }]}
+        self.write_config()
+
+    def test_principals_from_the_identity_region_are_planned_and_verified(self):
+        readers = f"arn:aws:quicksight:us-east-1:{TARGET}:group/default/prod-readers"
+        self.config["target"]["identity_region"] = "us-east-1"
+        self.identity_region_grant(readers)
+        bundle = {name: json.loads(json.dumps(asset).replace(f":{REGION}:", ":eu-west-1:"))
+                  for name, asset in fixture_assets().items()}
+        self.config["source"]["region"] = "eu-west-1"
+        self.write_config()
+        self.write_bundle(bundle)
+        plan = self.plan()
+        self.assertEqual(plan["target"]["identity_region"], "us-east-1")
+        target = Environment.parse(plan["target"], "target")
+        rules = permission_rules(plan, target)
+        client = Mock()
+        client.describe_dashboard_permissions.return_value = {
+            "DashboardArn": f"arn:aws:quicksight:eu-west-1:{TARGET}:dashboard/operations",
+            "Permissions": [{"Principal": readers, "Actions": ["quicksight:DescribeDashboard"]}],
+        }
+        verify_permissions(client, target, rules)
+        client.describe_dashboard_permissions.return_value["Permissions"][0]["Principal"] = (
+            f"arn:aws:quicksight:us-east-1:{TARGET}:group/default/other"
+        )
+        with self.assertRaisesRegex(MigrationError, "1 missing, 1 unexpected"):
+            verify_permissions(client, target, rules)
+
+    def test_identity_region_principal_without_setting_explains_the_fix(self):
+        self.identity_region_grant(f"arn:aws:quicksight:us-east-1:{TARGET}:group/default/prod-readers")
+        with self.assertRaisesRegex(MigrationError, "set target.identity_region"):
+            self.plan()
+
+    def test_identity_region_replaces_the_target_region_for_principals(self):
+        self.config["target"]["identity_region"] = "us-east-1"
+        self.identity_region_grant(f"arn:aws:quicksight:eu-west-1:{TARGET}:group/default/prod-readers")
+        with self.assertRaisesRegex(MigrationError, f"{TARGET}/us-east-1$"):
+            self.plan()
+
+    def test_identity_region_must_be_a_region_name(self):
+        for value in ("", " us-east-1", "US_EAST_1", 1):
+            with self.subTest(value=value):
+                self.config["target"]["identity_region"] = value
+                self.write_config()
+                with self.assertRaisesRegex(MigrationError, "identity_region"):
+                    config_from(self.config_path)
+
+
+class PackagingTests(unittest.TestCase):
+    def test_dependencies_resolve_from_pypi(self):
+        try:
+            import tomllib
+        except ModuleNotFoundError:  # Python 3.10
+            self.skipTest("tomllib requires Python 3.11")
+        project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
+        for requirement in project["project"]["dependencies"]:
+            self.assertNotIn("@", requirement, "PyPI rejects direct URL dependencies")
+            self.assertNotRegex(requirement, r"^qs[-_]preflight\b", "the PyPI name belongs to another project")
+
+    def test_bundle_checks_ship_inside_the_package(self):
+        from quicksight_migration import preflight
+        self.assertTrue(callable(preflight.check_bundle))
+        for module in Path(preflight.__file__).parent.glob("*.py"):
+            with self.subTest(module=module.name):
+                self.assertNotRegex(module.read_text(encoding="utf-8"), r"(?m)^\s*(from|import) qs_preflight\b")

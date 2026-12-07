@@ -6,7 +6,7 @@ import re
 import time
 
 from botocore.exceptions import ClientError
-from qs_preflight import unique_fields
+from .preflight import unique_fields
 
 from .model import Environment, MigrationError, object_fields, plan_digest
 

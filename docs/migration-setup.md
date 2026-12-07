@@ -35,8 +35,10 @@ configuration.
 Start with [the cross-account config](../examples/migration.json). Set the
 source and target account IDs, regions, and profile names. Map each source data
 source ID to the target manifest URI and, when applicable, a destination
-`role_arn`. Use destination-region QuickSight principal ARNs in
-`override_permissions`. Source sharing permissions are excluded from
+`role_arn`. Use the destination account's QuickSight principal ARNs in
+`override_permissions`. Users and groups belong to the account's QuickSight
+identity region. When the target region is a different region, add
+`"identity_region"` to `target` and use principal ARNs from that region. Source sharing permissions are excluded from
 tool-created exports. AWS leaves existing asset permissions in place when the
 import supplies neither exported permissions nor overrides.
 

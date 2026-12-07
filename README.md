@@ -7,8 +7,8 @@ to verify its S3 manifest bindings.
 
 ## Install
 
-Requires Python 3.10 or newer. The wheel installs the AWS SDK and
-[qs-preflight](https://github.com/Kishanr7/qs-preflight). Export, apply, and
+Requires Python 3.10 or newer. The wheel installs the AWS SDK and includes
+the offline bundle checks from qs-preflight. Export, apply, and
 verify use the AWS credential chain or named profiles. Plan works offline.
 Install from the GitHub release assets.
 
@@ -84,6 +84,9 @@ and [ML-DSA permissions guidance](https://aws.amazon.com/blogs/security/quantum-
   in AWS `OverridePermissions` format. Exports omit source permissions.
   The planner checks that the supplied principals belong to the destination
   and the verifier reads back the grants that the plan explicitly overrides.
+  QuickSight users and groups live in the account's identity region. If it
+  differs from the target region, set `"identity_region"` in `target`, for
+  example `"us-east-1"`, and use principal ARNs from that region.
 - Rerun apply with the same bundle, plan, and a valid approval to resume or recheck the same
   AWS import job. Plans expire for apply after 13 days, within AWS's 14-day
   job history. Create a fresh plan to start a new import. If export times

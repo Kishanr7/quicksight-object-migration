@@ -12,7 +12,6 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
     "boto3>=1.40,<2",
-    "qs-preflight @ https://github.com/Kishanr7/qs-preflight/releases/download/v0.1.0/qs_preflight-0.1.0-py3-none-any.whl#sha256=0a335fcf1ef0bfd918c6a828cabd4b61984e6a818ebbd74b331a9288be73d09a",
 ]
 
 [project.scripts]

@@ -1,0 +1,134 @@
+"""Offline S3 manifest checks for QuickSight JSON asset bundles.
+
+Vendored from qs-preflight 0.1.0 (MIT, same author) so the package has only
+PyPI-resolvable dependencies. The PyPI name qs-preflight belongs to an
+unrelated project; do not depend on it by name.
+"""
+
+import json
+from pathlib import PurePosixPath
+from zipfile import ZipFile
+
+
+def object_value(value, label):
+    if not isinstance(value, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return value
+
+
+def unique_fields(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON field {key!r}")
+        obj[key] = value
+    return obj
+
+
+def load_bundle(path):
+    assets = {"dashboard": {}, "dataset": {}, "datasource": {}}
+    id_fields = {"dashboard": "dashboardId", "dataset": "dataSetId", "datasource": "dataSourceId"}
+    with ZipFile(path) as archive:
+        for member in archive.infolist():
+            entry = PurePosixPath(member.filename)
+            if len(entry.parts) != 2 or entry.suffix != ".json":
+                continue
+            kind, _ = entry.parts
+            if kind not in assets:
+                continue
+            if entry.stem in assets[kind]:
+                raise ValueError(f"duplicate {kind} ID {entry.stem!r}")
+            with archive.open(member) as content:
+                asset = object_value(json.load(content, object_pairs_hook=unique_fields), member.filename)
+            if asset.get(id_fields[kind], entry.stem) != entry.stem:
+                raise ValueError(f"{member.filename} has a conflicting resource ID")
+            assets[kind][entry.stem] = asset
+    if not assets["dashboard"]:
+        raise ValueError("bundle contains no dashboard definitions")
+    return assets
+
+def references(node, field):
+    """Collect references from nested dashboard and dataset definitions."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == field:
+                if not isinstance(value, str):
+                    raise ValueError(f"{field} must be a QuickSight ARN")
+                yield value
+            else:
+                yield from references(value, field)
+    elif isinstance(node, list):
+        for item in node:
+            yield from references(item, field)
+
+
+def manifest_location(source, params):
+    if params:
+        if set(params) != {"S3Parameters"}:
+            raise ValueError("S3 data source override must use S3Parameters")
+        s3 = object_value(params["S3Parameters"], "S3Parameters")
+        location = object_value(s3.get("ManifestFileLocation"), "ManifestFileLocation")
+        bucket, key = location.get("Bucket"), location.get("Key")
+    else:
+        config = object_value(source.get("dataSourceParameters"), "dataSourceParameters")
+        s3 = object_value(config.get("s3Parameters"), "s3Parameters")
+        location = object_value(s3.get("manifestFileLocation"), "manifestFileLocation")
+        bucket, key = location.get("bucket"), location.get("key")
+    if not isinstance(bucket, str) or not isinstance(key, str) or not bucket or not key:
+        raise ValueError("manifest location requires a bucket and key")
+    return f"s3://{bucket}/{key}"
+
+
+def check_bundle(assets, overrides, allowlist):
+    checked = 0
+    findings = []
+    resource_arns = {}
+
+    def resource_ids(asset, field, kind):
+        ids = set()
+        for arn in references(asset, field):
+            parts = arn.split(":", 5)
+            if len(parts) != 6 or parts[0] != "arn" or parts[2] != "quicksight":
+                raise ValueError(f"{field} must be a QuickSight {kind} ARN")
+            resource_kind, _, resource_id = parts[5].partition("/")
+            if resource_kind != kind or not resource_id or "/" in resource_id:
+                raise ValueError(f"{field} must be a QuickSight {kind} ARN")
+            previous = resource_arns.setdefault((kind, resource_id), arn)
+            if previous != arn:
+                raise ValueError(f"conflicting ARNs for {kind} {resource_id!r}")
+            ids.add(resource_id)
+        return sorted(ids)
+
+    def check_dataset(dataset_id, path, ancestors):
+        nonlocal checked
+        dataset = assets["dataset"].get(dataset_id)
+        path = f"{path} -> dataset {dataset_id}"
+        if dataset is None or dataset_id in ancestors:
+            reason = "missing from bundle" if dataset is None else "cyclic dataset reference"
+            findings.append(f"{path}: {reason}")
+            return
+        for source_id in resource_ids(dataset, "dataSourceArn", "datasource"):
+            source = assets["datasource"].get(source_id)
+            source_path = f"{path} -> data source {source_id}"
+            if source is None:
+                findings.append(f"{source_path}: missing from bundle")
+            elif source.get("type") == "S3":
+                try:
+                    actual = manifest_location(source, overrides.get(source_id, {}))
+                except ValueError as exc:
+                    findings.append(f"{source_path}: {exc}")
+                    continue
+                checked += 1
+                if actual not in allowlist:
+                    findings.append(f"{source_path}: unexpected manifest {actual}")
+            elif not source.get("type"):
+                findings.append(f"{source_path}: missing data source type")
+        for parent_id in resource_ids(dataset, "dataSetArn", "dataset"):
+            check_dataset(parent_id, path, ancestors | {dataset_id})
+
+    for dashboard_id, dashboard in sorted(assets["dashboard"].items()):
+        for dataset_id in resource_ids(dashboard, "dataSetArn", "dataset"):
+            check_dataset(dataset_id, f"dashboard {dashboard_id}", set())
+    if not checked and not findings:
+        findings.append("no dashboard S3 manifest bindings found")
+    return checked, findings

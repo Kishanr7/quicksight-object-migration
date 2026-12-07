@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from zipfile import ZipFile
 
-from qs_preflight import check_bundle, load_bundle, references, unique_fields
+from .preflight import check_bundle, load_bundle, references, unique_fields
 
 
 BODY_LIMIT = 20 * 1024 * 1024
@@ -57,10 +57,11 @@ class Environment:
     account_id: str
     region: str
     profile: str | None = None
+    identity_region: str | None = None
 
     @classmethod
     def parse(cls, value, label):
-        fields = object_fields(value, label, ("account_id", "region"), ("profile",))
+        fields = object_fields(value, label, ("account_id", "region"), ("profile", "identity_region"))
         account_id = text(fields["account_id"], f"{label}.account_id")
         if not re.fullmatch(r"[0-9]{12}", account_id):
             raise MigrationError(f"{label}.account_id must contain 12 digits")
@@ -68,10 +69,20 @@ class Environment:
         if not re.fullmatch(r"[a-z0-9-]+", region):
             raise MigrationError(f"{label}.region must be an AWS region name")
         profile = text(fields["profile"], f"{label}.profile") if "profile" in fields else None
-        return cls(account_id, region, profile)
+        identity_region = None
+        if "identity_region" in fields:
+            identity_region = text(fields["identity_region"], f"{label}.identity_region")
+            if not re.fullmatch(r"[a-z0-9-]+", identity_region):
+                raise MigrationError(f"{label}.identity_region must be an AWS region name")
+        return cls(account_id, region, profile, identity_region)
 
     def key(self):
         return self.account_id, self.region
+
+    @property
+    def principal_region(self):
+        """QuickSight users and groups live in the account's identity region."""
+        return self.identity_region or self.region
 
 
 def manifest_parts(location):
@@ -226,10 +237,14 @@ def permission_grants(value, target):
         raise MigrationError("Permissions.Actions must contain 1 to 20 explicit QuickSight actions")
     for principal in principals:
         parts = principal.split(":", 5) if isinstance(principal, str) else []
-        if (len(parts) != 6 or parts[0] != "arn" or parts[2:5] != ["quicksight", target.region, target.account_id]
+        if (len(parts) != 6 or parts[0] != "arn"
+                or parts[2:5] != ["quicksight", target.principal_region, target.account_id]
                 or not re.fullmatch(r"(?:user|group)/[^/]+/.+|namespace/[^/]+", parts[5])
                 or "*" in principal):
-            raise MigrationError(f"permission principals must be QuickSight ARNs in {target.account_id}/{target.region}")
+            raise MigrationError(
+                f"permission principals must be QuickSight ARNs in {target.account_id}/{target.principal_region}"
+                + ("" if target.identity_region else "; set target.identity_region if users live in another region")
+            )
     return {(principal, action) for principal in principals for action in actions}
 
 
