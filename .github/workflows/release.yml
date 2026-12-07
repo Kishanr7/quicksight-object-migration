@@ -1,6 +1,7 @@
 name: Release
 
-# Push a tag such as v0.4.0 to test, build and publish to PyPI.
+# Push a tag such as v0.4.0 to test, build, publish to PyPI and then
+# create the GitHub release with the same files.
 # PyPI trusted publishing must be configured once for this repository,
 # workflow file release.yml and environment "pypi".
 
@@ -72,3 +73,42 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    # Runs only after PyPI accepted the upload, and attaches the same files.
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists; replacing its files with the published ones."
+            gh release upload "$TAG" dist/* --clobber
+            exit 0
+          fi
+          {
+            echo "Install from PyPI:"
+            echo
+            echo '```sh'
+            echo "python -m pip install quicksight-object-migration==$version"
+            echo '```'
+            echo
+            echo "The attached files are the ones published to PyPI, with these SHA-256 hashes:"
+            for file in dist/*; do
+              echo "- \`$(basename "$file")\`: \`$(sha256sum "$file" | cut -d' ' -f1)\`"
+            done
+          } > notes.md
+          gh release create "$TAG" dist/* --verify-tag \
+            --title "QuickSight Object Migration $TAG" \
+            --notes "$(cat notes.md)" --generate-notes
