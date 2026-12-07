@@ -16,7 +16,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
-from qs_preflight import load_bundle
+from .preflight import load_bundle
 
 from .approval import (
     MAX_APPROVAL_AGE, approval_claims, check_approval_window, key_region, sign_approval,
