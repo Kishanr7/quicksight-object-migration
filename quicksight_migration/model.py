@@ -174,6 +174,8 @@ def walk_paths(dataset_ids, links):
             raise MigrationError(f"cyclic dataset reference at {dataset_id}")
         path = (*ancestors, dataset_id)
         parents, sources = links(dataset_id)
+        if not parents and not sources:
+            raise MigrationError(f"dataset path {' -> '.join(path)} has no data source")
         paths.update((*path, source_id) for source_id in sources)
         for parent_id in sorted(parents):
             visit(parent_id, path)
@@ -196,7 +198,7 @@ def plan_digest(payload):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def inspect_bundle_inventory(bundle, selected_datasets):
+def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix=""):
     """Reject unreviewed datasets and embedded permissions in any bundle asset."""
     inventory = []
     dataset_entries = set()
@@ -213,11 +215,20 @@ def inspect_bundle_inventory(bundle, selected_datasets):
                 asset = json.load(stream, object_pairs_hook=unique_fields)
             if not isinstance(asset, dict):
                 raise MigrationError(f"{name} must contain a JSON object")
-            if asset.get("permissions"):
+            sharing = asset.get("linkSharingConfiguration", {})
+            if not isinstance(sharing, dict):
+                raise MigrationError(f"{name} has invalid linkSharingConfiguration")
+            if asset.get("permissions") or sharing.get("permissions"):
                 raise MigrationError(f"{name} includes source permissions; re-export without permissions")
             inventory.append(name)
     if len(inventory) != len(set(inventory)):
         raise MigrationError("bundle contains duplicate resource files")
+    if local_prefix:
+        names = set(inventory)
+        for name in inventory:
+            kind, separator, filename = name.partition("/")
+            if separator and f"{kind}/{local_prefix}{filename}" in names:
+                raise MigrationError(f"target ID for {name} collides with a source asset")
     unrelated = dataset_entries - set(selected_datasets)
     if unrelated:
         raise MigrationError("bundle contains unrelated datasets: " + ", ".join(sorted(unrelated)))
@@ -313,14 +324,11 @@ def build_plan(bundle, config):
     for kind in ("dashboard", "dataset", "datasource"):
         for asset_id in assets[kind]:
             identifier(prefix + asset_id, f"target {kind} ID")
-            if source.key() == target.key():
-                if prefix + asset_id in assets[kind]:
-                    raise MigrationError(f"target {kind} ID {prefix + asset_id} collides with a source asset")
     overrides = {}
     api_entries = []
     for source_id, binding in sorted(config["bindings"].items()):
         if assets["datasource"][source_id].get("type") != "S3":
-            raise MigrationError(f"data source {source_id}: v0.1 supports S3 CSV manifest sources")
+            raise MigrationError(f"data source {source_id}: this tool supports S3 manifest sources only")
         bucket, key = manifest_parts(binding["manifest"])
         s3_params = {"ManifestFileLocation": {"Bucket": bucket, "Key": key}}
         if "role_arn" in binding:
@@ -364,7 +372,9 @@ def build_plan(bundle, config):
         ]
     if seen_sources != set(config["bindings"]):
         raise MigrationError("bundle contains data sources outside the selected dashboard paths")
-    inventory = inspect_bundle_inventory(bundle, seen_datasets)
+    inventory = inspect_bundle_inventory(
+        bundle, seen_datasets, local_prefix=prefix if source.key() == target.key() else ""
+    )
     params = {"DataSources": api_entries}
     if prefix:
         params["ResourceIdOverrideConfiguration"] = {"PrefixForAllResources": prefix}

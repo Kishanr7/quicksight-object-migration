@@ -502,6 +502,40 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(MigrationError, r"theme/custom.json includes source permissions"):
             self.plan()
 
+    def test_rejects_source_link_sharing_during_plan_and_apply(self):
+        plan = self.plan()
+        assets = fixture_assets()
+        assets["dashboard/operations"]["linkSharingConfiguration"] = {
+            "permissions": [{"principal": arn("namespace", "default")}]
+        }
+        self.write_bundle(assets)
+        with self.assertRaisesRegex(MigrationError, "includes source permissions"):
+            self.plan()
+        plan["bundle_sha256"] = hashlib.sha256(self.bundle.read_bytes()).hexdigest()
+        plan["plan_id"] = plan_digest({k: v for k, v in plan.items() if k != "plan_id"})
+        with self.assertRaisesRegex(MigrationError, "includes source permissions"):
+            self.apply_approved(plan)
+
+    def test_theme_prefix_collision(self):
+        self.config["target"] = self.config["source"]
+        self.config["prefix"] = "qa-"
+        self.write_config()
+        assets = fixture_assets()
+        assets.update({"theme/custom": {}, "theme/qa-custom": {}})
+        self.write_bundle(assets)
+        with self.assertRaisesRegex(MigrationError, "theme/custom.json collides"):
+            self.plan()
+
+    def test_mixed_bound_and_unbound_datasets(self):
+        assets = fixture_assets()
+        assets["dataset/empty"] = {"dataSetId": "empty"}
+        assets["dashboard/operations"]["definition"]["dataSetIdentifierDeclarations"].append(
+            {"dataSetArn": arn("dataset", "empty")}
+        )
+        self.write_bundle(assets)
+        with self.assertRaisesRegex(MigrationError, "dataset path empty has no data source"):
+            self.plan()
+
     def test_plan_inventory_lists_bundled_dependencies(self):
         assets = fixture_assets()
         assets["theme/custom"] = {"resourceType": "theme"}

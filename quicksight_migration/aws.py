@@ -189,16 +189,18 @@ def check_plan_bundle(bundle, plan, now):
         raise MigrationError("plan timestamp is outside the safe import window; generate a fresh plan")
     if bundle_digest(bundle) != plan["bundle_sha256"]:
         raise MigrationError("bundle changed after planning")
-    if "planned_assets" not in plan:
-        prefix = plan["override_parameters"].get("ResourceIdOverrideConfiguration", {}).get(
-            "PrefixForAllResources", ""
-        )
-        inspect_bundle_inventory(bundle, {
-            dataset_id.removeprefix(prefix)
-            for bindings in plan["expected_bindings"].values()
-            for binding in bindings
-            for dataset_id in binding["path"][:-1]
-        })
+    prefix = plan["override_parameters"].get("ResourceIdOverrideConfiguration", {}).get(
+        "PrefixForAllResources", ""
+    )
+    same_environment = Environment.parse(plan["source"], "source").key() == Environment.parse(
+        plan["target"], "target"
+    ).key()
+    inspect_bundle_inventory(bundle, {
+        dataset_id.removeprefix(prefix)
+        for bindings in plan["expected_bindings"].values()
+        for binding in bindings
+        for dataset_id in binding["path"][:-1]
+    }, local_prefix=prefix if same_environment else "")
 
 
 def sign_plan(bundle, plan, key_arn, profile, validity):
