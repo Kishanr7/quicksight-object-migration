@@ -632,7 +632,7 @@ class WireTests(unittest.TestCase):
         for drift, message in [
             ("foreign", "dataset ARN does not belong"),
             ("dashboard", "published version is not healthy"),
-            ("missing-path", "planned binding is missing"),
+            ("missing-path", "dataset path sales -> base has no data source"),
             ("source", "data source sales is not healthy"),
         ]:
             with self.subTest(drift=drift):
