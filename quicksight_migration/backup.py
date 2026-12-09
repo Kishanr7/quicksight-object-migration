@@ -79,7 +79,7 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
         if (found != previous["exported_assets"] or sorted(created) != sorted(previous["left_in_place"])
                 or versions != previous["dashboard_versions"]):
             raise MigrationError("target changed since the backup; use another --backup directory")
-        check_analysis_snapshot(reader, target, analyses, previous, reviewed)
+        check_snapshot(reader, target, analyses, previous, reviewed)
         print(f"Reusing backup {archive} sha256 {previous['bundle_sha256']} (taken {taken})", flush=True)
         return
     if not found:
@@ -112,7 +112,7 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
                 metadata["analysis_updated_at"][label] = stamp.isoformat()
                 analyses[label] = reader.describe_analysis(AwsAccountId=target.account_id,
                                                            AnalysisId=label.split("/", 1)[1])["Analysis"]
-            check_analysis_snapshot(reader, target, analyses, metadata, reviewed)
+        check_snapshot(reader, target, analyses, metadata, reviewed)
         manifest = Path(tmp) / sidecar.name
         with open(manifest, "x", encoding="utf-8", opener=private_opener) as stream:
             json.dump(metadata, stream, indent=2, sort_keys=True)
@@ -121,7 +121,7 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
     print(f"Backup {archive} sha256 {digest}", flush=True)
 
 
-def check_analysis_snapshot(reader, target, analyses, metadata, reviewed):
+def check_snapshot(reader, target, analyses, metadata, reviewed):
     for label, asset in analyses.items():
         asset_id = label.split("/", 1)[1]
         stamp = asset.get("LastUpdatedTime")
@@ -131,7 +131,9 @@ def check_analysis_snapshot(reader, target, analyses, metadata, reviewed):
                 or sorted(datasets) != reviewed["restore"]["analysis_datasets"][asset_id]):
             raise MigrationError(f"{label}: target analysis differs from its backup; use another --backup directory")
         check_analysis_dependencies(asset_id, asset, reviewed["restore"])
-        verify_restore_grants(reader, target, {label: reviewed["restore"]["permissions"][label]}, False)
+    roots = set(analyses) | set(metadata["dashboard_versions"])
+    grants = reviewed["restore"]["permissions"]
+    verify_restore_grants(reader, target, {label: grants[label] for label in roots}, False)
 
 
 def check_analysis_dependencies(asset_id, analysis, restore):
@@ -312,6 +314,7 @@ def verify_restore(client, target, plan, refresh_inputs, *, allow_extra_grants=F
     restore = plan["restore"]
     if set(restore.get("permissions", {})) != {label for label, *_ in entries}:
         raise MigrationError("regenerate the restore plan to review its grants")
+    overrides = {item["DataSourceId"]: item for item in plan["override_parameters"].get("DataSources", [])}
     for label, method, params, binding in entries:
         response = describe_target(client, target, method, params)
         if response is None or asset_arn(response, label, target) != restore["exported_assets"][label]:
@@ -319,13 +322,16 @@ def verify_restore(client, target, plan, refresh_inputs, *, allow_extra_grants=F
         if method == "describe_data_source":
             source = response["DataSource"]
             source_id = params["DataSourceId"]
+            override = overrides[source_id]
             if source_id in plan.get("sql_types", {}):
-                override = next(entry for entry in plan["override_parameters"]["DataSources"] if entry["DataSourceId"] == source_id)
                 comparisons = connection_comparisons(plan["sql_types"][source_id], override, source)
                 if (source.get("Status") not in {"CREATION_SUCCESSFUL", "UPDATE_SUCCESSFUL"}
                         or any(actual != wanted for _, actual, wanted in comparisons)):
                     raise MigrationError(f"{label}: restored SQL binding differs from backup")
                 continue
+            secret = override.get("Credentials", {}).get("SecretArn")
+            if secret and source.get("SecretArn") != secret:
+                raise MigrationError(f"{label}: restored secret ARN differs from backup")
             kind = planned_source_type(binding)
             field = SOURCE_PARAMETERS[kind]
             planned = binding[field]

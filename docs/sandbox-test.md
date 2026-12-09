@@ -49,7 +49,7 @@ SQL_ID="${PREFIX}sales-sql"; UNSIGNED=qs-dst-unsigned; SIGNER=qs-signer
 KEY_ARN='arn:aws:kms:us-east-1:444455556666:key/REPLACE-WITH-TRUSTED-KEY-ID'
 IDENTITY_REGION=$(jq -r '.target.identity_region // .target.region' a.json)
 GROUP_B="arn:aws:quicksight:$IDENTITY_REGION:$TARGET:group/default/readers-b"
-qs() { aws --profile "$DEPLOY" --region "$REGION" quicksight "$@" --aws-account-id "$TARGET"; }
+qs() { aws --no-cli-pager --output json --profile "$DEPLOY" --region "$REGION" quicksight "$@" --aws-account-id "$TARGET"; }
 snapshot() {
   local mark=$1
   qs describe-dashboard --dashboard-id "$BOARD" > "evidence/$mark.dashboard.json" &&
@@ -121,16 +121,21 @@ qs-migrate apply --bundle a.qs --plan a.plan.json --approval a.approval.json \
   --trusted-key-arn "$KEY_ARN" --backup before-a | tee evidence/a-apply.txt
 qs list-ingestions --data-set-id "$SPICE" > evidence/after-import-ingestions.json
 snapshot A
-qs describe-data-set --data-set-id "$PREFIX$ATHENA_ID" > evidence/a-athena.json
-unzip -p a.qs "dataset/$ATHENA_ID.json" | jq -ej --arg k "$TABLE_KEY" \
-  '.physicalTableMap[$k].customSql.sqlQuery | strings' > evidence/export.sql
-jq -ej --arg k "$TABLE_KEY" '.DataSet.PhysicalTableMap[$k].CustomSql.SqlQuery | strings' \
-  evidence/a-athena.json > evidence/deployed.sql
-cmp evidence/export.sql evidence/deployed.sql
+(
+  set -eo pipefail
+  qs describe-data-set --data-set-id "$PREFIX$ATHENA_ID" > evidence/a-athena.json
+  unzip -p a.qs "dataset/$ATHENA_ID.json" | jq -ej --arg k "$TABLE_KEY" \
+    '.physicalTableMap[$k].customSql.sqlQuery | strings | select(length > 0)' > evidence/export.sql
+  jq -ej --arg k "$TABLE_KEY" '.DataSet.PhysicalTableMap[$k].CustomSql.SqlQuery | strings | select(length > 0)' \
+    evidence/a-athena.json > evidence/deployed.sql
+  test -s evidence/export.sql && test -s evidence/deployed.sql || exit 1
+  cmp evidence/export.sql evidence/deployed.sql
+  echo "Confirmed byte-for-byte SQL readback"
+)
 jq '.DataSource | {Type,DataSourceParameters,SecretArn,VpcConnectionProperties}' evidence/A.sql.json
 ```
 
-A silent `cmp` with exit 0 confirms byte-for-byte SQL readback. If built-in verification fails after import, retain the job ID and still capture the readbacks for diagnosis. Check the Athena query history/workgroup, results access and caller's role-passing permission. Compare secret ARN, VPC ARN and SQL endpoint or instance ID to A's plan for each private SQL source.
+Check off SQL readback only when the confirmation line prints. If built-in verification fails after import, retain the job ID and still capture the readbacks for diagnosis. Check the Athena query history/workgroup, results access and caller's role-passing permission. Compare secret ARN, VPC ARN and SQL endpoint or instance ID to A's plan for each private SQL source.
 
 ### 7. Refresh SPICE and verify rerun behavior
 
@@ -215,18 +220,34 @@ qs-migrate apply --plan restore.plan.json --bundle "$BACKUP" --approval restore.
 
 ```bash
 qs-migrate verify --plan restore.plan.json 2>&1 | tee evidence/restore-verify.txt
-snapshot restored
-for m in A B restored; do
-  jq -S '.Definition' "evidence/$m.analysis-definition.json" > "evidence/$m.analysis-definition.sorted.json"
-  jq -S '.Permissions | map(.Actions |= sort) | sort_by(.Principal)' "evidence/$m.authors.json" > "evidence/$m.authors.sorted.json"
-  jq -S '.Definition' "evidence/$m.definition.json" > "evidence/$m.definition.sorted.json"
-  jq -S '.Permissions | map(.Actions |= sort) | sort_by(.Principal)' \
-    "evidence/$m.grants.json" > "evidence/$m.grants.sorted.json"
-done
-diff -u evidence/A.definition.sorted.json evidence/restored.definition.sorted.json
-diff -u evidence/A.grants.sorted.json evidence/restored.grants.sorted.json
-diff -u evidence/A.authors.sorted.json evidence/restored.authors.sorted.json
-diff -u evidence/A.analysis-definition.sorted.json evidence/restored.analysis-definition.sorted.json
+(
+  set -eo pipefail
+  snapshot restored
+  for m in A B restored; do
+    for kind in analysis-definition definition authors grants; do
+      test -s "evidence/$m.$kind.json"
+    done
+    for kind in analysis-definition definition; do
+      jq -eS '.Definition | objects | select(length > 0)' "evidence/$m.$kind.json" > "evidence/$m.$kind.sorted.json"
+    done
+    for kind in authors grants; do
+      jq -eS 'def grants: arrays | map(.Actions |= sort) | sort_by(.Principal);
+              {direct: (.Permissions | grants), link: ((.LinkSharingConfiguration.Permissions // []) | grants)}' \
+        "evidence/$m.$kind.json" > "evidence/$m.$kind.sorted.json"
+    done
+  done
+  for kind in definition analysis-definition; do
+    if cmp -s "evidence/A.$kind.sorted.json" "evidence/B.$kind.sorted.json"; then
+      echo "Missing expected A-to-B change in $kind" >&2
+      exit 1
+    fi
+    diff -u "evidence/A.$kind.sorted.json" "evidence/restored.$kind.sorted.json"
+  done
+  echo "Confirmed both restored definitions match A"
+  diff -u evidence/A.authors.sorted.json evidence/restored.authors.sorted.json
+  diff -u evidence/A.grants.sorted.json evidence/restored.grants.sorted.json
+  echo "Confirmed restored grants match A"
+)
 for m in A restored; do
   jq -S '.DataSource | {Type,DataSourceParameters,SecretArn,VpcConnectionProperties}' "evidence/$m.sql.json"
   jq -S '.Analysis | {DataSetArns,ThemeArn,TopicArns,Status,Errors}' "evidence/$m.analysis.json"

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "quicksight-object-migration"
 version = "0.5.0"
-description = "Plan, apply and verify QuickSight S3 and Athena dashboard promotions"
+description = "Plan, apply and verify QuickSight dashboard and analysis promotions with S3, Athena, Redshift and RDS"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -36,7 +36,7 @@ dependencies = [
 Homepage = "https://github.com/Kishanr7/quicksight-object-migration"
 Documentation = "https://github.com/Kishanr7/quicksight-object-migration/blob/main/docs/migration-setup.md"
 Issues = "https://github.com/Kishanr7/quicksight-object-migration/issues"
-Changelog = "https://github.com/Kishanr7/quicksight-object-migration/releases"
+Changelog = "https://github.com/Kishanr7/quicksight-object-migration/blob/main/CHANGELOG.md"
 
 [project.scripts]
 qs-migrate = "quicksight_migration.cli:main"

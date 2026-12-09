@@ -94,6 +94,7 @@ class Sandbox(ThreadingHTTPServer):
         self.download_redirect = None
         self.source_account = SOURCE
         self.permission_drift = False
+        self.preexisting_dashboard_grants = {}
         self.restored_dashboard_grants = {}
         self.analysis_grants = []
         self.throttled_reads = 0
@@ -305,7 +306,8 @@ class Handler(BaseHTTPRequestHandler):
         if resource == "analyses" and self.server.drift == "analysis-grants":
             result["Permissions"] = []
         if resource == "dashboards":
-            result.update(self.server.restored_dashboard_grants)
+            result.update(self.server.restored_dashboard_grants if self.server.imports
+                          else self.server.preexisting_dashboard_grants)
         if self.server.permission_drift and resource == "dashboards":
             result["Permissions"].append({
                 "Principal": arn("group", "default/unreviewed", TARGET), "Actions": ["quicksight:QueryDashboard"],
@@ -595,6 +597,13 @@ class WireTests(unittest.TestCase):
         self.generate_plan()
         assets = fixture_assets(TARGET)
         assets["dashboard/operations"].update(dashboard or {})
+        if dashboard:
+            def grants(scope):
+                return [{"Principal": g["principal"], "Actions": g["actions"]} for g in scope["permissions"]]
+            self.server.preexisting_dashboard_grants = {
+                "Permissions": grants(dashboard),
+                "LinkSharingConfiguration": {"Permissions": grants(dashboard["linkSharingConfiguration"])},
+            }
         self.server.preexisting = {
             ("dashboards", "operations"): {"Dashboard": {"Arn": arn("dashboard", "operations", TARGET),
                                                         "Version": {"VersionNumber": 7}}},
@@ -735,6 +744,15 @@ class WireTests(unittest.TestCase):
         self.assertEqual(params["DataSources"][0]["DataSourceParameters"]["S3Parameters"]
                          ["ManifestFileLocation"]["Bucket"], DEV)
 
+    def test_backup_rejects_unexported_dashboard_link_grants(self):
+        directory = self.prepare_partial_backup()
+        self.server.preexisting_dashboard_grants["LinkSharingConfiguration"] = {"Permissions": [{
+            "Principal": arn("group", "default/users", TARGET), "Actions": ["quicksight:QueryDashboard"],
+        }]}
+        self.apply("--backup", directory, fail="link_sharing: extra grant not in backup")
+        self.assertFalse(self.server.calls("import"))
+        self.assertFalse(list(directory.glob("*.backup.*")))
+
     def test_dashboard_published_during_backup_blocks_import(self):
         directory = self.prepare_partial_backup()
         self.server.publish_during_backup = True
@@ -761,6 +779,11 @@ class WireTests(unittest.TestCase):
         version["VersionNumber"] = 8
         self.apply("--backup", directory, fail="target changed since the backup")
         version["VersionNumber"] = 7
+        self.server.preexisting_dashboard_grants["Permissions"] = [{
+            "Principal": arn("group", "default/users", TARGET), "Actions": ["quicksight:QueryDashboard"],
+        }]
+        self.apply("--backup", directory, fail="permissions: extra grant not in backup")
+        self.server.preexisting_dashboard_grants.clear()
         self.assertEqual(len(self.server.calls("import")), 1)
         result = self.apply("--backup", directory)
         self.assertIn("Reusing backup", result.stdout)

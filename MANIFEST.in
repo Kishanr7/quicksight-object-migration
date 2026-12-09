@@ -1,2 +1,3 @@
 include examples/*.json
-include docs/migration-setup.md
+include CHANGELOG.md
+include docs/migration-setup.md docs/sandbox-test.md

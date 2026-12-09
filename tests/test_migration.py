@@ -91,6 +91,34 @@ class BackupBindingTests(unittest.TestCase):
         source["credentials"] = {"secretArn": secret}
         self.assertEqual(backed_up_binding("sales", source)["Credentials"], {"SecretArn": secret})
 
+    def test_restore_checks_the_archived_s3_secret_arn(self):
+        from quicksight_migration.backup import backed_up_binding, verify_restore
+        target = Environment(TARGET, REGION)
+        client = aws_client("quicksight")
+        label = "datasource/sales"
+        source = fixture_assets(TARGET)[label]
+        secret = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:old"
+        source["credentials"] = {"secretArn": secret}
+        binding = backed_up_binding("sales", source)
+        asset = arn("datasource", "sales", TARGET)
+        plan = {"planned_assets": [label + ".json"], "override_parameters": {"DataSources": [binding]},
+                "restore": {"exported_assets": {label: asset},
+                            "permissions": {label: {"permissions": [], "link_sharing": []}}}}
+        request = {"AwsAccountId": TARGET, "DataSourceId": "sales"}
+        for actual in (None, secret + "-other", secret):
+            with self.subTest(actual=actual), Stubber(client) as stub:
+                data = {"Arn": asset, "Type": "S3", "Status": "UPDATE_SUCCESSFUL",
+                        "DataSourceParameters": binding["DataSourceParameters"]}
+                if actual:
+                    data["SecretArn"] = actual
+                stub.add_response("describe_data_source", {"DataSource": data}, request)
+                if actual == secret:
+                    stub.add_response("describe_data_source_permissions", {"DataSourceArn": asset}, request)
+                    self.assertEqual(verify_restore(client, target, plan, None), 1)
+                else:
+                    with self.assertRaisesRegex(MigrationError, "restored secret ARN differs from backup"):
+                        verify_restore(client, target, plan, None)
+
     def test_athena_restore_verifies_planned_workgroup_and_role(self):
         from quicksight_migration.backup import verify_restore
         client = aws_client("quicksight")
