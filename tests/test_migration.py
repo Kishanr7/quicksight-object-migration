@@ -17,7 +17,7 @@ from botocore.exceptions import CredentialRetrievalError, SSOTokenLoadError
 from botocore.stub import ANY, Stubber
 
 from quicksight_migration.approval import approval_claims
-from quicksight_migration.aws import apply_plan, connect, import_source, verify_bindings, verify_permissions, wait_for_job
+from quicksight_migration.aws import apply_plan, check_plan_bundle, connect, import_source, verify_bindings, verify_permissions, wait_for_job
 from quicksight_migration.cli import main
 from quicksight_migration.preflight import MAX_MEMBER_BYTES
 from quicksight_migration.model import (
@@ -216,6 +216,79 @@ class MigrationTests(unittest.TestCase):
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             code = main([str(item) for item in arguments])
         return code, output.getvalue(), errors.getvalue()
+
+    def test_analysis_selection_validation(self):
+        self.config["dashboard_ids"] = []
+        for ids in ([], "bad", ["a/b"], ["duplicate", "duplicate"], list(map(str, range(101)))):
+            with self.subTest(ids=ids):
+                self.config["analysis_ids"] = ids
+                self.write_config()
+                with self.assertRaises(MigrationError):
+                    config_from(self.config_path)
+        self.config.update(analysis_ids=["a"], dashboard_ids=list(map(str, range(100))))
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "100 IDs in total"):
+            config_from(self.config_path)
+
+    def test_analysis_plan_requires_selected_assets_and_valid_dataset_paths(self):
+        assets = fixture_assets()
+        assets["analysis/authors"] = {"definition": {"dataSetIdentifierDeclarations": [
+            {"dataSetArn": arn("dataset", "absent")}]}}
+        self.write_bundle(assets)
+        with self.assertRaisesRegex(MigrationError, "exactly match analysis_ids"):
+            self.plan()
+        self.config["analysis_ids"] = ["authors"]
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "analysis authors -> dataset absent: missing"):
+            self.plan()
+
+    def test_mixed_plan_requires_review_of_each_bundled_analysis(self):
+        assets = fixture_assets()
+        assets["analysis/authors"] = {"definition": assets["dashboard/operations"]["definition"]}
+        self.write_bundle(assets)
+        self.config["analysis_ids"] = ["authors"]
+        self.write_config()
+        plan = self.plan()
+        self.assertEqual(plan["analysis_ids"], ["authors"])
+        # A dashboard that shares its dataset cannot substitute for the analysis at signing.
+        binding = plan["expected_bindings"]["analysis/authors"][0]
+        original = binding["path"]
+        binding["path"] = original[1:]
+        with self.assertRaisesRegex(MigrationError, "reviewed dataset paths differ"):
+            check_plan_bundle(self.bundle, plan, plan["created_at"])
+        binding["path"] = original
+        del plan["expected_bindings"]["analysis/authors"]
+        with self.assertRaisesRegex(MigrationError, "analysis inventory"):
+            check_plan_bundle(self.bundle, plan, plan["created_at"])
+        del plan["analysis_ids"]
+        plan["planned_assets"].remove("analysis/authors.json")
+        with self.assertRaisesRegex(MigrationError, "analysis inventory"):
+            check_plan_bundle(self.bundle, plan, plan["created_at"])
+
+    def test_analysis_permission_overrides_are_scoped_to_the_analysis(self):
+        assets = fixture_assets()
+        assets["analysis/operations"] = {"definition": assets["dashboard/operations"]["definition"]}
+        self.write_bundle(assets)
+        grant = {"Principals": [arn("group", "default/authors", TARGET)], "Actions": ["quicksight:UpdateAnalysis"]}
+        rule = {"AnalysisIds": ["*"], "Permissions": grant}
+        self.config.update(prefix="prod-", analysis_ids=["operations"], override_permissions={"Analyses": [rule]})
+        self.write_config()
+        rules = permission_rules(self.plan(), Environment(TARGET, REGION))
+        self.assertEqual(set(rules), {("Analyses", "prod-operations")})
+        grant["Actions"] = ["quicksight:UpdateDashboard"]
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "cannot be granted on an analysis"):
+            self.plan()
+
+    def test_verify_unhealthy_analysis_status(self):
+        target = Environment(TARGET, REGION)
+        client = aws_client("quicksight")
+        with Stubber(client) as stub:
+            stub.add_response("describe_analysis", {"Analysis": {"Arn": arn("analysis", "authors", TARGET),
+                              "Status": "UPDATE_FAILED"}}, {"AwsAccountId": TARGET, "AnalysisId": "authors"})
+            with self.assertRaisesRegex(MigrationError, "analysis authors: analysis is not healthy"):
+                verify_bindings(client, target, {"analysis/authors": []})
+            stub.assert_no_pending_responses()
 
     def test_existing_plan_payloads_match_main(self):
         # Digests of the stable fields produced by main (6537817) with these same fixtures.

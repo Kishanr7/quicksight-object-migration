@@ -8,12 +8,17 @@ import time
 from dataclasses import dataclass
 
 from .sql import SQL_ENGINES, SQL_PARAMETERS, sql_override
-from .preflight import check_bundle, load_bundle, open_bundle, references, unique_fields
+from .preflight import check_bundle, load_bundle, open_bundle, promotion_roots, references, unique_fields
 
 
 BODY_LIMIT = 20 * 1024 * 1024
 STAGED_LIMIT = 1024 * 1024 * 1024
+ANALYSIS_RESOURCE_ACTIONS = {"quicksight:" + action for action in (
+    "DescribeAnalysis", "QueryAnalysis", "UpdateAnalysis", "DeleteAnalysis", "RestoreAnalysis",
+    "DescribeAnalysisPermissions", "UpdateAnalysisPermissions",
+)}
 PERMISSION_ASSETS = {
+    "Analyses": ("analysis", "Analysis", "describe_analysis_permissions"),
     "Dashboards": ("dashboard", "Dashboard", "describe_dashboard_permissions"),
     "DataSets": ("dataset", "DataSet", "describe_data_set_permissions"),
     "DataSources": ("datasource", "DataSource", "describe_data_source_permissions"),
@@ -153,8 +158,8 @@ def config_from(path):
     raw = read_json(path)
     athena_settings = {key for key in raw if key.startswith("athena_")} if isinstance(raw, dict) else set()
     config = object_fields(
-        raw, "configuration", ("source", "target", "dashboard_ids", "bindings"),
-        ("prefix", "override_permissions", "staging_bucket", "approval", "sql_custom_sql", *athena_settings),
+        raw, "configuration", ("source", "target", "bindings"),
+        ("dashboard_ids", "analysis_ids", "prefix", "override_permissions", "staging_bucket", "approval", "sql_custom_sql", *athena_settings),
     )
     approval_mode(config)
     source = Environment.parse(config["source"], "source")
@@ -167,12 +172,17 @@ def config_from(path):
     if source.key() == target.key() and not prefix:
         raise MigrationError("same-account, same-region migrations require a target prefix")
 
-    ids = config["dashboard_ids"]
-    if not isinstance(ids, list) or not 1 <= len(ids) <= 100:
-        raise MigrationError("dashboard_ids must contain 1 to 100 dashboard IDs")
-    ids = [identifier(item, "dashboard ID") for item in ids]
-    if len(ids) != len(set(ids)):
-        raise MigrationError("dashboard_ids contains duplicates")
+    for kind in ("dashboard", "analysis"):
+        field = kind + "_ids"
+        ids = config.get(field, [])
+        if not isinstance(ids, list):
+            raise MigrationError(f"{field} must be a list")
+        validated = [identifier(item, kind + " ID") for item in ids]
+        if len(validated) != len(set(validated)):
+            raise MigrationError(f"{field} contains duplicates")
+    count = len(config.get("dashboard_ids", [])) + len(config.get("analysis_ids", []))
+    if not 1 <= count <= 100:
+        raise MigrationError("dashboard_ids and analysis_ids must contain 1 to 100 IDs in total")
     bindings = config["bindings"]
     if not isinstance(bindings, dict) or not bindings:
         raise MigrationError("bindings must map source data source IDs to target connection settings")
@@ -383,6 +393,8 @@ def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", sche
                 raise MigrationError(
                     f"bundle contains a nested file {name}; expected QuickSight JSON files named <type>/<id>.json"
                 )
+            if name.lower().startswith("analysis/") and not name.startswith("analysis/"):
+                raise MigrationError(f"{name}: expected analysis/<id>.json")
             if name.startswith("dataset/"):
                 dataset_entries.add(name.removeprefix("dataset/").removesuffix(".json"))
             with archive.open(member) as stream:
@@ -419,7 +431,7 @@ def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", sche
     return sorted(inventory)
 
 
-def permission_grants(value, target):
+def permission_grants(value, target, *, kind=None):
     entry = object_fields(value, "permissions", ("Principals", "Actions"))
     principals, actions = entry["Principals"], entry["Actions"]
     if not isinstance(principals, list) or not 1 <= len(principals) <= 64:
@@ -429,6 +441,8 @@ def permission_grants(value, target):
         for action in actions
     ):
         raise MigrationError("Permissions.Actions must contain 1 to 20 explicit QuickSight actions")
+    if kind == "analysis" and set(actions) - ANALYSIS_RESOURCE_ACTIONS:
+        raise MigrationError("analysis permission rule contains actions that cannot be granted on an analysis")
     for principal in principals:
         parts = principal.split(":", 5) if isinstance(principal, str) else []
         if (len(parts) != 6 or parts[0] != "arn"
@@ -474,7 +488,7 @@ def permission_rules(plan, target):
                 raise MigrationError(f"{id_field} must target bundled assets using destination IDs, including any prefix")
             expected = {}
             if "Permissions" in entry:
-                expected["Permissions"] = permission_grants(entry["Permissions"], target)
+                expected["Permissions"] = permission_grants(entry["Permissions"], target, kind=kind)
             if "LinkSharingConfiguration" in entry:
                 link = object_fields(entry["LinkSharingConfiguration"], "LinkSharingConfiguration", (), ("Permissions",))
                 expected["LinkSharingConfiguration"] = (
@@ -501,11 +515,13 @@ def build_plan(bundle, config):
         raise MigrationError("bundles over 20 MiB require a target-account staging_bucket")
     digest = bundle_digest(bundle)
     assets = load_bundle(bundle)
-    if set(assets["dashboard"]) != set(config["dashboard_ids"]):
+    if set(assets["dashboard"]) != set(config.get("dashboard_ids", [])):
         raise MigrationError("bundle dashboards must exactly match dashboard_ids")
+    if set(assets["analysis"]) != set(config.get("analysis_ids", [])):
+        raise MigrationError("bundle analyses must exactly match analysis_ids")
     if set(assets["datasource"]) != set(config["bindings"]):
         raise MigrationError("bindings must exactly match the bundle's data source IDs")
-    for kind in ("dashboard", "dataset", "datasource"):
+    for kind in ("dashboard", "analysis", "dataset", "datasource"):
         for asset_id in assets[kind]:
             identifier(prefix + asset_id, f"target {kind} ID")
     overrides = {}
@@ -565,17 +581,17 @@ def build_plan(bundle, config):
 
     expected = {}
     seen_sources = set()
-    for dashboard_id, dashboard in sorted(assets["dashboard"].items()):
+    for kind, asset_id, root in promotion_roots(assets):
         paths = walk_paths(
-            [resource_id(arn, "dataset", source) for arn in references(dashboard, "dataSetArn")], links
+            [resource_id(arn, "dataset", source) for arn in references(root, "dataSetArn")], links
         )
         if not paths:
-            raise MigrationError(f"dashboard {dashboard_id} has no data source binding to verify")
+            raise MigrationError(f"{kind} {asset_id} has no data source binding to verify")
         seen_sources.update(path[-1] for path in paths)
         bindings = []
         for path in paths:
             binding = config["bindings"][path[-1]]
-            expected_binding = {"path": [prefix + asset_id for asset_id in path]}
+            expected_binding = {"path": [prefix + node_id for node_id in path]}
             if prefix + path[-1] in sql_types:
                 expected_binding["type"] = sql_types[prefix + path[-1]].lower()
             elif binding.get("type") == "athena":
@@ -583,9 +599,10 @@ def build_plan(bundle, config):
             else:
                 expected_binding["manifest"] = binding["manifest"]
             bindings.append(expected_binding)
-        expected[prefix + dashboard_id] = bindings
+        expected[("analysis/" if kind == "analysis" else "") + prefix + asset_id] = bindings
     if seen_sources != set(config["bindings"]):
-        raise MigrationError("bundle contains data sources outside the selected dashboard paths")
+        roots = "dashboard and analysis" if assets["analysis"] else "dashboard"
+        raise MigrationError(f"bundle contains data sources outside the selected {roots} paths")
     athena_sources = {key for key, binding in config["bindings"].items() if binding.get("type") == "athena"}
     athena_tables = {}
     sql_tables = {}
@@ -645,6 +662,8 @@ def build_plan(bundle, config):
         "expected_bindings": expected,
         "planned_assets": inventory,
     }
+    if assets["analysis"]:
+        payload["analysis_ids"] = sorted(prefix + key for key in assets["analysis"])
     if sql_types:
         if any(path.split("/")[0].lower() == "vpcconnection" for path in inventory):
             raise MigrationError("SQL promotions require existing target VPC connections; remove bundled VPC assets")
@@ -663,6 +682,23 @@ def build_plan(bundle, config):
     return {**payload, "plan_id": plan_digest(payload)}
 
 
+def check_analysis_inventory(plan, inventory):
+    prefix = plan["override_parameters"].get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources", "")
+    ids = sorted(prefix + path[len("analysis/"):-5] for path in inventory if path.startswith("analysis/") and path.endswith(".json"))
+    if "restore" in plan:
+        reviewed = sorted(plan["restore"].get("analysis_datasets", {}))
+    else:
+        reviewed = []
+        for key, bindings in plan["expected_bindings"].items():
+            if key.startswith("analysis/"):
+                if not bindings:
+                    raise MigrationError(f"{key} has no reviewed dataset paths; regenerate the plan")
+                reviewed.append(key.removeprefix("analysis/"))
+        reviewed.sort()
+    if ids != plan.get("analysis_ids", []) or ids != reviewed:
+        raise MigrationError("analysis inventory differs from the reviewed analyses; regenerate the plan")
+
+
 def load_plan(path):
     plan = read_json(path)
     if not isinstance(plan, dict):
@@ -673,13 +709,14 @@ def load_plan(path):
     required = {"schema_version", "created_at", "source", "target", "bundle_sha256",
                 "override_parameters", "expected_bindings"}
     optional = {"override_permissions", "staging_bucket", "nonce", "planned_assets", "approval", "refresh_schedule_datasets",
-                "athena_tables", "sql_tables", "sql_types", "sql_custom_sql", "restore", *ATHENA_SETTINGS}
+                "athena_tables", "sql_tables", "sql_types", "sql_custom_sql", "restore", "analysis_ids", *ATHENA_SETTINGS}
     extra = payload.keys() - required - optional
     if extra:
         raise MigrationError(f"plan contains unknown fields {sorted(extra)} from a different version; "
                              "regenerate the plan with the version used for apply")
     object_fields(payload, "plan", required, optional)
     approval_mode(plan)
+    check_analysis_inventory(plan, plan.get("planned_assets", []))
     if "sql_tables" in plan:
         athena_ids = {entry["DataSourceId"] for entry in plan["override_parameters"].get("DataSources", [])
                       if "AthenaParameters" in entry["DataSourceParameters"]}

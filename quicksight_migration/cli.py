@@ -44,7 +44,7 @@ def parser():
     doctor.add_argument("--step", choices=STEPS, action="append")
     doctor.add_argument("--key-arn", help="KMS signing key ARN for read-only diagnostics")
     doctor.add_argument("--json", action="store_true", help="print a machine-readable report")
-    export = commands.add_parser("export", help="export dashboards with dependencies")
+    export = commands.add_parser("export", help="export dashboards and analyses with dependencies")
     export.add_argument("--config", required=True, type=Path)
     export.add_argument("--output", required=True, type=Path)
     export.add_argument("--resume-job")
@@ -124,6 +124,9 @@ def main(argv=None):
             detail = " (unsigned apply allowed with the reviewed plan ID)" if mode == "none" else ""
             print(f"Approval: {mode}{detail}")
             print(f"Bundle contains {len(plan['planned_assets'])} asset file(s).")
+            for entry in plan["planned_assets"]:
+                if entry.startswith("theme/"):
+                    print(f"  Theme: {entry}")
             for dashboard, bindings in sorted(plan["expected_bindings"].items()):
                 for binding in bindings:
                     source_id = binding["path"][-1]

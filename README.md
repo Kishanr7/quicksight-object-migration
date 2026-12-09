@@ -1,9 +1,8 @@
 # QuickSight Object Migration
 
-`qs-migrate` promotes Amazon QuickSight dashboards backed by S3, Athena, Redshift, RDS or Aurora between AWS
-environments. It exports dashboard dependencies, produces a reviewable plan,
-requires a signed approval by default before import, and reads back the published dashboard
-to verify its data source bindings.
+`qs-migrate` promotes Amazon QuickSight dashboards and analyses backed by S3, Athena, Redshift, RDS or Aurora between AWS
+environments. It exports their dependencies, produces a reviewable plan,
+requires a signed approval by default before import, and verifies each target dashboard and analysis against its planned data source bindings.
 
 ## Install
 
@@ -22,8 +21,7 @@ Check runner permissions before the first migration with `qs-migrate doctor --co
 ## Promote a dashboard
 
 Copy [examples/migration.json](https://github.com/Kishanr7/quicksight-object-migration/blob/main/examples/migration.json) to `migration.json`.
-Set the source and target accounts, regions, profiles, and source dashboard
-IDs. Map each source data source ID to its target manifest, Athena workgroup or database connection.
+Set the source and target accounts, regions, profiles, and source asset IDs. To include an editable analysis, add `"analysis_ids": ["operations-authoring"]`. For an analysis-only export, omit `dashboard_ids` or set it to `[]`. Map each source data source ID to its target manifest, Athena workgroup or database connection.
 See [Cross-account and same-account setup](https://github.com/Kishanr7/quicksight-object-migration/blob/main/docs/migration-setup.md) for role
 permissions and examples for QA and production in one account.
 
@@ -48,7 +46,7 @@ the same account and region. A migration can update existing target assets
 whose IDs match.
 
 Apply requests AWS rollback for failed import jobs, then checks the published
-dashboard, configured S3 access roles, and explicit permission overrides.
+dashboard or analysis, configured S3 access roles, and explicit permission overrides.
 A read-back mismatch fails apply and leaves
 the job ID in the output. A successful AWS import with a read-back mismatch
 requires a corrective import. Verify is read-only by default.

@@ -59,8 +59,8 @@ def unique_fields(pairs):
 
 
 def load_bundle(path, *, require_dashboard=True):
-    assets = {"dashboard": {}, "dataset": {}, "datasource": {}}
-    id_fields = {"dashboard": "dashboardId", "dataset": "dataSetId", "datasource": "dataSourceId"}
+    id_fields = {"dashboard": "dashboardId", "analysis": "analysisId", "dataset": "dataSetId", "datasource": "dataSourceId"}
+    assets = {kind: {} for kind in id_fields}
     with open_bundle(path) as archive:
         for member in archive.infolist():
             entry = PurePosixPath(member.filename)
@@ -76,9 +76,15 @@ def load_bundle(path, *, require_dashboard=True):
             if asset.get(id_fields[kind], entry.stem) != entry.stem:
                 raise ValueError(f"{member.filename} has a conflicting resource ID")
             assets[kind][entry.stem] = asset
-    if require_dashboard and not assets["dashboard"]:
-        raise ValueError("bundle contains no dashboard definitions")
+    if require_dashboard and not (assets["dashboard"] or assets["analysis"]):
+        raise ValueError("bundle contains no dashboard or analysis definitions")
     return assets
+
+def promotion_roots(assets):
+    for kind in ("dashboard", "analysis"):
+        for asset_id, asset in sorted(assets.get(kind, {}).items()):
+            yield kind, asset_id, asset
+
 
 def references(node, field):
     """Collect references from nested dashboard and dataset definitions."""
@@ -166,9 +172,9 @@ def check_bundle(assets, overrides, allowlist, work_groups=()):
         for parent_id in resource_ids(dataset, "dataSetArn", "dataset"):
             check_dataset(parent_id, path, ancestors | {dataset_id})
 
-    for dashboard_id, dashboard in sorted(assets["dashboard"].items()):
-        for dataset_id in resource_ids(dashboard, "dataSetArn", "dataset"):
-            check_dataset(dataset_id, f"dashboard {dashboard_id}", set())
+    for kind, asset_id, root in promotion_roots(assets):
+        for dataset_id in resource_ids(root, "dataSetArn", "dataset"):
+            check_dataset(dataset_id, f"{kind} {asset_id}", set())
     if not checked and not findings:
-        findings.append("no dashboard data source bindings found")
+        findings.append("no analysis data source bindings found" if assets.get("analysis") else "no dashboard data source bindings found")
     return checked, findings

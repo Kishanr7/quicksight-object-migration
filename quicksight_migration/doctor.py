@@ -36,7 +36,7 @@ PROBE_ACTIONS = {"DescribeAccountSettings", "DescribeNamespace", "ListDataSource
 DATASET_READS = ("DescribeDataSetRefreshProperties", "ListRefreshSchedules")
 BUNDLE_UPDATES = {"dashboard": ("UpdateDashboardLinks", "UpdateDashboardPublishedVersion"),
                   "dataset": ("PutDataSetRefreshProperties", "DeleteDataSetRefreshProperties")}
-QS_ACTIONS = PROBE_ACTIONS | set(DATASET_READS) | {action for actions in BUNDLE_UPDATES.values() for action in actions} | {"CreateIngestion", "DescribeIngestion", "ListIngestions", "PassDataSet", "PassDataSource"}
+QS_ACTIONS = PROBE_ACTIONS | set(DATASET_READS) | {action for actions in BUNDLE_UPDATES.values() for action in actions} | {"CreateIngestion", "DescribeIngestion", "ListIngestions", "PassDataSet", "PassDataSource", "PassTopic"}
 QS_ACTIONS.update(a for actions in JOB_ACTIONS.values() for a in actions)
 QS_ACTIONS.update(verb + name for name in ASSETS.values() for verb in ("Describe", "Create", "Update", "Delete"))
 QS_ACTIONS.update(verb + ASSETS[kind] + "Permissions" for kind in GRANTS for verb in ("Describe", "Update"))
@@ -66,7 +66,10 @@ def inventory(config, plan, source):
             assets[kind].add(asset_id)
     elif plan:
         for dashboard, bindings in plan["expected_bindings"].items():
-            assets["dashboard"].add(dashboard)
+            if dashboard.startswith("analysis/"):
+                assets["analysis"].add(dashboard.removeprefix("analysis/"))
+            else:
+                assets["dashboard"].add(dashboard)
             for binding in bindings:
                 assets["dataset"].update(binding["path"][:-1])
                 assets["datasource"].add(binding["path"][-1])
@@ -76,7 +79,8 @@ def inventory(config, plan, source):
                 assets[kind] = {asset.removeprefix(original_prefix) for asset in ids}
         unknown.append("legacy plan has no complete asset inventory")
     else:
-        assets["dashboard"].update(prefix + key for key in config["dashboard_ids"])
+        for kind in ("dashboard", "analysis"):
+            assets[kind].update(prefix + key for key in config.get(kind + "_ids", []))
         assets["datasource"].update(prefix + key for key in config["bindings"])
         assets["dataset"].add(prefix + "*")
         unknown.append("dependency inventory unavailable; supply --plan")
@@ -122,7 +126,7 @@ def requirements(step, config, plan, env, partition, key):
         name = ASSETS[kind]
         for arn in arns:
             if step in ("export", "backup", "plan") or deploy or (verify and (
-                    kind in ("dashboard", "datasource", "dataset") or settings.get("restore"))):
+                    kind in ("dashboard", "analysis", "datasource", "dataset") or settings.get("restore"))):
                 qs("Describe" + name, arn)
             if kind == "dataset" and (source or step == "backup" or deploy):
                 qs("DescribeDataSetRefreshProperties", arn)
@@ -143,6 +147,8 @@ def requirements(step, config, plan, env, partition, key):
                     qs("Create" + name, resource)
                 qs("Update" + name, arn)
                 qs("Delete" + name, arn)
+                if kind == "topic" and assets.get("analysis"):
+                    qs("PassTopic", arn)
                 if kind in ("dataset", "datasource"):
                     qs("Pass" + name, arn)
                 if kind in ("dataset", "topic"):
@@ -170,9 +176,15 @@ def requirements(step, config, plan, env, partition, key):
                     qs(action, base + "datasource/" + source_id)
             for parent in parents:
                 qs("PassDataSet", base + "dataset/" + parent)
-        for datasets in restored.get("dashboard_datasets", {}).values():
-            for dataset in datasets:
-                qs("PassDataSet", base + "dataset/" + dataset)
+        for theme in restored.get("analysis_themes", {}).values():
+            qs("DescribeTheme", theme)
+        for topics in restored.get("analysis_topics", {}).values():
+            for topic in topics:
+                qs("PassTopic", topic)
+        for field in ("dashboard_datasets", "analysis_datasets"):
+            for datasets in restored.get(field, {}).values():
+                for dataset in datasets:
+                    qs("PassDataSet", base + "dataset/" + dataset)
 
     if verify:
         if plan and "override_permissions" in plan:
@@ -198,7 +210,7 @@ def requirements(step, config, plan, env, partition, key):
                     if not isinstance(scope, dict):
                         raise MigrationError(f"invalid permission rule for {group}")
                     if "Permissions" in scope:
-                        principals.update(p for p, _ in permission_grants(scope["Permissions"], env))
+                        principals.update(p for p, _ in permission_grants(scope["Permissions"], env, kind=kind))
         for scopes in settings.get("restore", {}).get("permissions", {}).values():
             for grants in scopes.values():
                 principals.update(g["principal"] for g in grants)

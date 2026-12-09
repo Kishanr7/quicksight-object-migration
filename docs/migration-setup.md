@@ -29,12 +29,12 @@ Exit codes are **0** when all checks are OK, **1** for any DENIED, and **2** for
 
 Enable QuickSight in every account and region used by the migration. Register
 the destination QuickSight users or groups before granting access. Migrations
-deploy dashboard definitions and their bundled dependencies. Prepare the S3
+deploy dashboard and analysis definitions and their bundled dependencies. Prepare the S3
 manifest files and the data they reference separately.
 
 | Identity | Required access |
 | --- | --- |
-| Source export profile | `StartAssetBundleExportJob`, `DescribeAssetBundleExportJob`, and read access to the selected dashboards and the exported dependencies. |
+| Source export profile | `StartAssetBundleExportJob`, `DescribeAssetBundleExportJob`, and read access to the selected dashboards, analyses and exported dependencies. |
 | Destination deploy profile | `StartAssetBundleImportJob`, `DescribeAssetBundleImportJob`, and the resource-level create, update, describe, and rollback permissions for the imported assets. Grant the relevant `Update*Permissions` and `Describe*Permissions` actions for explicitly reviewed sharing overrides. |
 | Approval and deployment identities | Give the approver `kms:Sign` and the deployer `kms:Verify` for the pinned ML-DSA key. A key in another account requires the KMS key policy and the caller's IAM policy to allow the operation. |
 | Target QuickSight data access role | Trust the QuickSight service. Grant read access to the destination manifest and the objects it lists. Add bucket listing for referenced prefixes if required. The deploy role needs `iam:PassRole` on the approved destination role supplied as `role_arn`. |
@@ -96,7 +96,7 @@ tool-created exports. AWS leaves existing asset permissions in place when the
 import supplies neither exported permissions nor overrides.
 
 Export once, then run `plan → sign → apply → verify` for the destination.
-The planner supports grants on dashboards, datasets, data sources, and themes,
+The planner supports grants on dashboards, analyses, datasets, data sources, and themes,
 including dashboard link-sharing overrides. Explicit IDs are the destination
 IDs, with any prefix already applied. A single `"*"` selects every bundled
 asset of that type. Use non-overlapping rules for a given grant type.
@@ -105,6 +105,37 @@ After import, `apply` and `verify` check the actual manifest, any specified
 S3 access role, and the direct or link-sharing grants in the plan.
 Review group membership and access inherited from folders separately.
 [AWS asset bundle override behavior](https://docs.aws.amazon.com/quicksight/latest/developerguide/assetbundle-import.html#assetbundle-import-permissions)
+
+## Promote editable analyses
+
+This configuration exports a dashboard and an analysis with their dependencies. To promote only the analysis, omit `dashboard_ids` or set it to an empty list. Select 1 to 100 assets in total. IDs must be unique within each list. A dashboard and an analysis can share an ID.
+
+```json
+{
+  "source": {"account_id": "111122223333", "region": "us-east-1", "profile": "quicksight-dev"},
+  "target": {"account_id": "444455556666", "region": "us-east-1", "profile": "quicksight-prod"},
+  "dashboard_ids": ["operations"],
+  "analysis_ids": ["operations-authoring"],
+  "bindings": {"sales": {"manifest": "s3://prod-reporting/manifests/sales.json"}}
+}
+```
+
+Use the same export, plan, sign, apply and verify commands. The plan lists bundled themes and identifies each analysis binding as `analysis/<target-id>`. Verify checks the analysis status, reported errors and dataset paths. To grant editing access, use `override_permissions.Analyses` with `AnalysisIds`, the target author or group ARN, and its approved analysis actions. IDs in permission rules must include any target prefix. The target user needs QuickSight author access.
+
+Add `quicksight:DescribeAnalysis` for the source export and target readback. Target import and rollback can require `quicksight:CreateAnalysis`, `quicksight:UpdateAnalysis` and `quicksight:DeleteAnalysis`. Grant `quicksight:DescribeAnalysisPermissions` for grant checks and backups, and `quicksight:UpdateAnalysisPermissions` for sharing overrides or restores. Include the corresponding theme permissions when a custom theme is bundled. The backup and restore workflow covers existing analyses and themes. [AWS asset bundle permissions](https://docs.aws.amazon.com/quicksight/latest/developerguide/assetbundle-permissions.html)
+
+For an author who should have full control of the analysis, AWS documents this resource grant. It permits editing, deletion and sharing. Replace the group and target analysis ID before including it in `override_permissions`. AWS validates the action combination during import. [AWS analysis permission example](https://docs.aws.amazon.com/quicksight/latest/developerguide/update-analysis-permissions.html)
+
+```json
+{"Analyses": [{"AnalysisIds": ["operations-authoring"], "Permissions": {
+  "Principals": ["arn:aws:quicksight:us-east-1:444455556666:group/default/authors"],
+  "Actions": ["quicksight:DescribeAnalysis", "quicksight:QueryAnalysis", "quicksight:UpdateAnalysis",
+             "quicksight:DeleteAnalysis", "quicksight:RestoreAnalysis",
+             "quicksight:DescribeAnalysisPermissions", "quicksight:UpdateAnalysisPermissions"]
+}}]}
+```
+
+Plans containing analyses record their target IDs so older runners reject them before import. Regenerate analysis plans made with an earlier PR build. Dashboard-only plans keep their existing format. Before an import with backup, the runner compares each exported analysis's dataset references, topic references, explicit theme and direct grants with the target. For an analysis using a topic, the import role can also need `quicksight:PassTopic` on that topic. When reusing a snapshot, it also checks the analysis's last update time. If an author has edited the analysis, take a fresh backup in a new directory.
 
 ## Athena workgroups
 
