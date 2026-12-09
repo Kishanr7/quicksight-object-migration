@@ -16,7 +16,7 @@ from pathlib import Path
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from .refresh import refresh_datasets
 from .preflight import load_bundle
@@ -26,7 +26,7 @@ from .approval import (
     validate_approval, verify_signature,
 )
 from .model import (
-    BODY_LIMIT, STAGED_LIMIT, PERMISSION_ASSETS, Environment, MigrationError, approval_mode, bundle_digest, dataset_links,
+    BODY_LIMIT, STAGED_LIMIT, PERMISSION_ASSETS, Environment, ExtraRestoreGrants, MigrationError, approval_mode, bundle_digest, dataset_links,
     inspect_bundle_inventory, permission_rules, plan_digest, resource_id, walk_paths,
     SOURCE_PARAMETERS, athena_queries, planned_source_type, query_comparisons, source_destination,
 )
@@ -269,7 +269,14 @@ def check_unsigned_runner(account_id):
         raise MigrationError(f"target account {account_id} is outside QS_MIGRATE_UNSIGNED_ACCOUNTS")
 
 
-def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=None, unsigned_plan_id=None, backup=None):
+def check_grant_option(plan, allow_extra_grants):
+    if allow_extra_grants and "restore" not in plan:
+        raise MigrationError("--allow-extra-grants applies only to restore plans")
+
+
+def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=None, unsigned_plan_id=None,
+               backup=None, allow_extra_grants=False, plan_path="<plan>"):
+    check_grant_option(plan, allow_extra_grants)
     policy = os.environ.get("QS_MIGRATE_REQUIRE_BACKUP", "0")
     if policy not in {"0", "1"}:
         raise MigrationError("QS_MIGRATE_REQUIRE_BACKUP must be 0 or 1")
@@ -327,7 +334,16 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
             if start_error.response["Error"]["Code"] not in {"ResourceExistsException", "ConflictException"}:
                 raise
     wait_for_job(lambda: reader.describe_asset_bundle_import_job(**request), job_id, timeout, interval)
-    return verify_deployment(reader, target, plan, permissions)
+    try:
+        return verify_deployment(reader, target, plan, permissions, allow_extra_grants=allow_extra_grants)
+    except (ValueError, ClientError, BotoCoreError, KeyError, TypeError, OSError) as exc:
+        if "restore" not in plan:
+            raise
+        hint = f'qs-migrate verify --plan "{plan_path}"'
+        if isinstance(exc, ExtraRestoreGrants):
+            hint += " --allow-extra-grants"
+        raise MigrationError(f"restore import completed, but verification failed: {exc}; "
+                             f"inspect the target, then rerun {hint}") from exc
 
 
 def verify_bindings(client, target, expected, *, roles=None, athena_tables=None, refresh_inputs=None):
@@ -433,6 +449,7 @@ def verify_permissions(client, target, rules):
 
 
 def verify_plan(plan, *, refresh=False, timeout=900, interval=5, attempt=1, on_verified=None, allow_extra_grants=False):
+    check_grant_option(plan, allow_extra_grants)
     target = Environment.parse(plan["target"], "target")
     permissions = permission_rules(plan, target)
     session = connect(target)

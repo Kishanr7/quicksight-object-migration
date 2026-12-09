@@ -11,7 +11,7 @@ from zipfile import BadZipFile
 
 from .aws import export_assets, live_permissions, private_opener
 from .model import (
-    BODY_LIMIT, PERMISSION_ASSETS, Environment, MigrationError, SOURCE_PARAMETERS, approval_mode, athena_queries,
+    BODY_LIMIT, PERMISSION_ASSETS, Environment, ExtraRestoreGrants, MigrationError, SOURCE_PARAMETERS, approval_mode, athena_queries,
     bundle_digest, dataset_links, inspect_bundle_inventory, object_fields, plan_digest,
     read_json, resource_id, source_destination, planned_source_type, text,
 )
@@ -215,7 +215,8 @@ PERMISSION_READERS.update({
 
 
 def verify_restore_grants(client, target, permissions, allow_extra):
-    failures = []
+    missing = []
+    extra = []
     for label, scopes in sorted(permissions.items()):
         kind, _, asset_id = label.partition("/")
         kind = kind.lower()
@@ -226,15 +227,16 @@ def verify_restore_grants(client, target, permissions, allow_extra):
         for scope, api_scope in (("permissions", "Permissions"), ("link_sharing", "LinkSharingConfiguration")):
             expected = {(grant["principal"], action) for grant in scopes[scope] for action in grant["actions"]}
             for principal, action in sorted(expected - actual[api_scope]):
-                failures.append(f"{label} {scope}: missing restored grant {principal} {action}")
+                missing.append(f"{label} {scope}: missing restored grant {principal} {action}")
             for principal, action in sorted(actual[api_scope] - expected):
                 message = f"{label} {scope}: extra grant not in backup: {principal} {action}"
                 if allow_extra:
                     print(f"WARNING: {message}", file=sys.stderr)
                 else:
-                    failures.append(message)
-    if failures:
-        raise MigrationError("permission verification failed: " + "; ".join(failures))
+                    extra.append(message)
+    if missing or extra:
+        error = MigrationError if missing else ExtraRestoreGrants
+        raise error("permission verification failed: " + "; ".join(missing + extra))
 
 
 def verify_restore(client, target, plan, refresh_inputs, *, allow_extra_grants=False):

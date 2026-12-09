@@ -24,6 +24,10 @@ class MigrationError(ValueError):
     """A migration cannot safely progress."""
 
 
+class ExtraRestoreGrants(MigrationError):
+    """Every verification failure was an extra grant on a restored asset."""
+
+
 def read_json(path):
     with path.open(encoding="utf-8-sig") as stream:
         return json.load(stream, object_pairs_hook=unique_fields)

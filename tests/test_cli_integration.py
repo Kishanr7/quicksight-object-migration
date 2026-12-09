@@ -601,18 +601,38 @@ class WireTests(unittest.TestCase):
         self.run_cli("verify", "--plan", tampered, fail="changed after creation")
         self.bundle, self.plan, self.approval = archive, plan, self.root / "restore.approval"
         self.sign()
-        self.apply(fail="missing restored grant")
+        self.server.permission_drift = True
+        mixed = self.apply(fail="restore import completed, but verification failed")
+        self.assertIn("missing restored grant", mixed.stderr)
+        self.assertIn("extra grant not in backup", mixed.stderr)
+        self.assertNotIn("--allow-extra-grants", mixed.stderr)
+        missing = self.apply("--allow-extra-grants", fail="missing restored grant")
+        self.assertIn("restore import completed", missing.stderr)
         live = {"Principal": principal, "Actions": [action]}
         self.server.restored_dashboard_grants = {"Permissions": [live]}
         self.run_cli("verify", "--plan", plan, "--allow-extra-grants", fail="link_sharing: missing restored grant")
         self.server.restored_dashboard_grants["LinkSharingConfiguration"] = {"Permissions": [live]}
         self.server.permission_drift = True
+        strict = self.apply(fail="restore import completed, but verification failed")
+        self.assertIn(f'qs-migrate verify --plan "{plan}" --allow-extra-grants', strict.stderr)
+        allowed = self.apply("--allow-extra-grants")
+        self.assertIn("WARNING: dashboard/operations permissions: extra grant not in backup", allowed.stderr)
+        self.assertIn("Verified 2 restored asset(s)", allowed.stdout)
         self.run_cli("verify", "--plan", plan, fail="extra grant not in backup")
         self.server.drift = "data-role"  # AWS returns a RoleArn the archived binding did not set.
         result = self.run_cli("verify", "--plan", plan, "--allow-extra-grants")
         self.assertIn("WARNING: dashboard/operations permissions: extra grant not in backup", result.stderr)
         self.server.drift = "restore-manifest"
         self.run_cli("verify", "--plan", plan, "--allow-extra-grants", fail="binding differs from backup")
+
+    def test_forward_apply_and_verify_refuse_extra_grants_before_aws(self):
+        self.prepare()
+        self.generate_plan()
+        self.server.operations.clear()
+        message = "--allow-extra-grants applies only to restore plans"
+        self.apply("--allow-extra-grants", fail=message)
+        self.run_cli("verify", "--plan", self.plan, "--allow-extra-grants", fail=message)
+        self.assertFalse(self.server.operations)
 
     def test_backup_policy_and_empty_target(self):
         self.prepare()

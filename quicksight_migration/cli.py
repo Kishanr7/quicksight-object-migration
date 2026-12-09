@@ -67,7 +67,8 @@ def parser():
     apply.add_argument("--unsigned-plan-id", help="reviewed plan ID for an explicitly unsigned deployment")
     verify = commands.add_parser("verify", help="verify the target and optionally refresh SPICE datasets")
     verify.add_argument("--plan", required=True, type=Path)
-    verify.add_argument("--allow-extra-grants", action="store_true", help="warn about extra grants on restored assets")
+    for command in (apply, verify):
+        command.add_argument("--allow-extra-grants", action="store_true", help="warn about extra grants on restored assets")
     verify.add_argument("--refresh", action="store_true", help="start or resume a full refresh of verified SPICE datasets")
     verify.add_argument("--refresh-attempt", type=int, help="positive ingestion attempt number with --refresh (default: 1)")
     for command in (export, apply, verify):
@@ -177,6 +178,7 @@ def main(argv=None):
                     args.bundle, plan, args.timeout, args.poll_interval,
                     approval=read_approval(args.approval) if args.approval is not None else None,
                     trusted_key=args.trusted_key_arn, unsigned_plan_id=args.unsigned_plan_id, backup=args.backup,
+                    allow_extra_grants=args.allow_extra_grants, plan_path=args.plan,
                 )
                 print_verified(plan, checked)
             else:
