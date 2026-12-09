@@ -516,6 +516,22 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(MigrationError, "includes source permissions"):
             self.apply_approved(plan)
 
+    def test_legacy_plan_requires_signature(self):
+        plan = self.plan()
+        self.assertEqual(plan.pop("approval"), "signed")
+        plan.pop("plan_id")
+        plan["plan_id"] = plan_digest(plan)
+        self.plan_path.write_text(json.dumps(plan))
+        legacy = load_plan(self.plan_path)
+        with self.assertRaisesRegex(MigrationError, "signed apply requires"):
+            apply_plan(self.bundle, legacy, 1, 1)
+
+    def test_invalid_approval_setting_fails_planning(self):
+        self.config["approval"] = False
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, 'approval must be "signed" or "none"'):
+            self.plan()
+
     def test_theme_prefix_collision(self):
         self.config["target"] = self.config["source"]
         self.config["prefix"] = "qa-"

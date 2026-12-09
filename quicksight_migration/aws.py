@@ -4,6 +4,7 @@ import base64
 import hashlib
 import os
 import ssl
+import sys
 import tempfile
 import time
 import urllib.error
@@ -23,8 +24,8 @@ from .approval import (
     validate_approval, verify_signature,
 )
 from .model import (
-    BODY_LIMIT, STAGED_LIMIT, PERMISSION_ASSETS, Environment, MigrationError, bundle_digest, dataset_links,
-    inspect_bundle_inventory, permission_rules, resource_id, walk_paths,
+    BODY_LIMIT, STAGED_LIMIT, PERMISSION_ASSETS, Environment, MigrationError, approval_mode, bundle_digest, dataset_links,
+    inspect_bundle_inventory, permission_rules, plan_digest, resource_id, walk_paths,
 )
 
 
@@ -241,14 +242,28 @@ def sign_plan(bundle, plan, key_arn, profile, validity):
     return sign_approval(https_client(session, "kms"), claims)
 
 
-def apply_plan(bundle, plan, timeout, interval, *, approval, trusted_key):
+def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=None, unsigned_plan_id=None):
     check_plan_bundle(bundle, plan, int(time.time()))
-    claims, signature = validate_approval(approval, plan, trusted_key)
+    mode = approval_mode(plan)
+    claims = None
+    if unsigned_plan_id is None:
+        if approval is None or trusted_key is None:
+            raise MigrationError("signed apply requires --approval and --trusted-key-arn")
+        claims, signature = validate_approval(approval, plan, trusted_key)
+    else:
+        if mode != "none" or approval is not None or trusted_key is not None:
+            raise MigrationError('--unsigned-plan-id requires approval "none" and no signing arguments')
+        payload = {k: v for k, v in plan.items() if k != "plan_id"}
+        if unsigned_plan_id != plan["plan_id"] or unsigned_plan_id != plan_digest(payload):
+            raise MigrationError("unsigned plan ID differs from the reviewed plan")
     target = Environment.parse(plan["target"], "target")
-    session = connect(target)
-    kms = https_client(session, "kms", region_name=key_region(trusted_key))
-    verify_signature(kms, claims, signature)
     permissions = permission_rules(plan, target)
+    if claims is None:
+        print(f"WARNING: applying plan {unsigned_plan_id} without signed approval", file=sys.stderr, flush=True)
+    session = connect(target)
+    if claims is not None:
+        kms = https_client(session, "kms", region_name=key_region(trusted_key))
+        verify_signature(kms, claims, signature)
     client = quicksight(session)
     reader = quicksight_reader(session)
     job_id = "qsm-" + plan["plan_id"]
@@ -261,9 +276,11 @@ def apply_plan(bundle, plan, timeout, interval, *, approval, trusted_key):
             raise
         try:
             overrides = {"OverridePermissions": plan["override_permissions"]} if "override_permissions" in plan else {}
-            check_approval_window(claims)
+            if claims is not None:
+                check_approval_window(claims)
             source = import_source(bundle, plan, session, target)
-            check_approval_window(claims)
+            if claims is not None:
+                check_approval_window(claims)
             client.start_asset_bundle_import_job(
                 **request, AssetBundleImportSource=source,
                 OverrideParameters=plan["override_parameters"], FailureAction="ROLLBACK", **overrides,

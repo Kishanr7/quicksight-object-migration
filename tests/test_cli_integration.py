@@ -777,13 +777,39 @@ class WireTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
     def test_apply_without_approval_cannot_reach_aws(self):
-        result = subprocess.run(
-            [self.executable, "apply", "--plan", str(self.plan), "--bundle", str(self.bundle)],
-            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=20,
-        )
-        self.assertEqual(result.returncode, 2)
-        self.assertIn("--approval", result.stderr)
+        self.prepare()
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle()
+        args = ("--plan", self.plan, "--bundle", self.bundle)
+        self.run_cli("apply", *args, fail="requires --approval and --trusted-key-arn")
+        plan = json.loads(self.plan.read_text())
+        reviewed = plan["plan_id"]
+        self.run_cli("apply", *args, "--unsigned-plan-id", reviewed, fail='requires approval "none"')
+        plan["approval"] = "none"
+        self.plan.write_text(json.dumps(plan))
+        self.run_cli("apply", *args, "--unsigned-plan-id", reviewed, fail="changed after creation")
+        plan.pop("plan_id")
+        plan["plan_id"] = plan_digest(plan)
+        self.plan.write_text(json.dumps(plan))
+        self.run_cli("apply", *args, "--unsigned-plan-id", reviewed, fail="differs from the reviewed plan")
         self.assertFalse(self.server.operations)
+
+    def test_unsigned_apply_verifies_and_resumes_without_kms(self):
+        self.settings["approval"] = "none"
+        self.prepare()
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle()
+        reviewed = json.loads(self.plan.read_text())["plan_id"]
+        args = ("--plan", self.plan, "--bundle", self.bundle, "--unsigned-plan-id", reviewed)
+        self.run_cli("apply", *args, "--trusted-key-arn", TRUSTED_KEY, fail="no signing arguments")
+        self.assertFalse(self.server.operations)
+        for _ in range(2):
+            result = self.run_cli("apply", *args)
+            self.assertIn("without signed approval", result.stderr)
+            self.assertIn("Verified 1 S3 manifest binding", result.stdout)
+        self.assertFalse(self.server.calls("kms-sign"))
+        self.assertFalse(self.server.calls("kms-verify"))
+        self.assertEqual(len(self.server.calls("import")), 1)
 
     def test_trusted_key_cannot_be_selected_by_the_approval(self):
         self.prepare()
@@ -826,7 +852,6 @@ class WireTests(unittest.TestCase):
         plan = json.loads(self.plan.read_text(encoding="utf-8"))
         plan.pop("plan_id")
         plan["bundle_sha256"] = bundle_sha256
-        plan["override_permissions"] = {"Dashboards": [{"DashboardIds": ["*"]}]}
         plan_id = plan_digest(plan)
         self.plan.write_text(json.dumps({**plan, "plan_id": plan_id}), encoding="utf-8")
         package = json.loads(self.approval.read_text(encoding="utf-8"))

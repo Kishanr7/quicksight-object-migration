@@ -30,6 +30,20 @@ configuration.
 · [AWS import troubleshooting](https://repost.aws/knowledge-center/quicksight-troubleshoot-asset-bundle)
 · [Cross-account KMS key policy](https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-modifying-external-accounts.html)
 
+## Choose the deployment approval policy
+
+Use `"approval": "signed"` for production, or omit the field for the same
+behavior. Existing plans without this field still require the trusted key and
+detached signature. Keep the production runner configured with its pinned key.
+
+For a sandbox where the deployment owner accepts unsigned imports, set
+`"approval": "none"` in the migration configuration before planning. Review the
+plan and record its full ID separately, then skip the signing step and run
+`qs-migrate apply --plan sandbox.plan.json --bundle dashboards.qs --unsigned-plan-id "$REVIEWED_PLAN_ID"`.
+The ID binds this decision to the exact plan. Supply it again to resume the
+same job. The sandbox profile needs the usual QuickSight and data permissions;
+KMS approval-key permissions are optional for this workflow.
+
 ## Cross-account promotion
 
 Start with [the cross-account config](../examples/migration.json). Set the

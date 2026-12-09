@@ -2,7 +2,7 @@
 
 `qs-migrate` promotes S3-backed Amazon QuickSight dashboards between AWS
 environments. It exports dashboard dependencies, produces a reviewable plan,
-requires a signed approval before import, and reads back the published dashboard
+requires a signed approval by default before import, and reads back the published dashboard
 to verify its S3 manifest bindings.
 
 ## Install
@@ -37,7 +37,7 @@ You can also start with a QuickSight JSON export made with all dependencies
 and without source permissions.
 Review the bundle inventory and bindings listed in the plan JSON before applying.
 The planner rejects unrelated datasets and exported permissions. Apply verifies
-the planned bundle, trusted signature, and target AWS identity before it starts
+the planned bundle, applicable approval, and target AWS identity before it starts
 an import. It imports every asset in the reviewed bundle. The destination
 IDs are preserved unless you set `prefix`. Use a prefix for imports into
 the same account and region. A migration can update existing target assets
@@ -69,6 +69,21 @@ requires a corrective import. Verify is a read-only recheck.
 
 [KMS key specs](https://docs.aws.amazon.com/kms/latest/developerguide/symm-asymm-choose-key-spec.html)
 and [ML-DSA permissions guidance](https://aws.amazon.com/blogs/security/quantum-resistant-signing-on-aws-part-2-enforce-your-ml-dsa-algorithm-policy-with-scps-and-iam/).
+
+### Optional approval for a sandbox
+
+Keep signed approval (the default) for production. To opt out for a sandbox,
+set the top-level configuration field `"approval": "none"` and generate a new
+plan. Review its destination, grants, bundle and plan ID. Supply the ID recorded
+at review time when applying:
+
+```sh
+qs-migrate apply --plan sandbox.plan.json --bundle dashboards.qs --unsigned-plan-id "$REVIEWED_PLAN_ID"
+```
+
+Unsigned apply prints a warning and skips KMS. Keep the reviewed ID in the
+deployment owner's trusted settings. Reading it from the incoming plan during
+deployment defeats the independent check. Legacy plans require signed approval.
 
 ### Credentials, permissions, and retries
 
