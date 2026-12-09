@@ -694,3 +694,101 @@ class VersionTests(unittest.TestCase):
             main(["--version"])
         self.assertEqual(exit_.exception.code, 0)
         self.assertEqual(output.getvalue().strip(), f"qs-migrate {version('quicksight-object-migration')}")
+
+
+class AuditRoundTwoTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.bundle = self.root / "export.qs"
+        self.config = {
+            "source": {"account_id": SOURCE, "region": REGION},
+            "target": {"account_id": TARGET, "region": REGION},
+            "dashboard_ids": ["operations"],
+            "bindings": {"sales": {"manifest": f"s3://{PROD}/{KEY}"}},
+        }
+        self.config_path = self.root / "migration.json"
+
+    def write(self):
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        with ZipFile(self.bundle, "w", ZIP_DEFLATED) as archive:
+            for name, document in fixture_assets().items():
+                archive.writestr(f"{name}.json", json.dumps(document))
+
+    def patch_first_member(self, local_offset, central_offset, change):
+        data = bytearray(self.bundle.read_bytes())
+        for signature, offset in ((b"PK\x03\x04", local_offset), (b"PK\x01\x02", central_offset)):
+            change(data, data.find(signature) + offset)
+        self.bundle.write_bytes(bytes(data))
+
+    def plan_cli(self):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            code = main(["plan", "--config", str(self.config_path), "--bundle", str(self.bundle),
+                         "--output", str(self.root / "plan.json")])
+        return code, errors.getvalue()
+
+    def test_failed_job_reports_the_aws_error_text(self):
+        errors = [{"Arn": arn("datasource", f"s{i}", TARGET), "Type": "InvalidParameterValue",
+                   "Message": f"RoleArn {i} cannot be assumed"} for i in range(7)]
+        response = {"JobStatus": "FAILED_ROLLBACK_COMPLETED", "Errors": errors}
+        with self.assertRaises(MigrationError) as failure:
+            wait_for_job(lambda: response, "qsm-1", 1, 1)
+        message = str(failure.exception)
+        self.assertIn(f"InvalidParameterValue on {arn('datasource', 's0', TARGET)}: RoleArn 0 cannot be assumed", message)
+        self.assertIn("RoleArn 4 cannot be assumed", message)
+        self.assertNotIn("RoleArn 5", message)
+        self.assertIn("2 more", message)
+
+    def test_export_checks_the_output_directory_before_contacting_aws(self):
+        self.write()
+        with patch("quicksight_migration.aws.connect") as connect:
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                code = main(["export", "--config", str(self.config_path),
+                             "--output", str(self.root / "missing" / "export.qs")])
+        self.assertEqual(code, 1)
+        self.assertIn("output directory does not exist", errors.getvalue())
+        connect.assert_not_called()
+
+    def test_manifest_bucket_characters_are_checked(self):
+        for bucket in ("my bucket", "bucket@prod", "ab", "x" * 256):
+            with self.subTest(bucket=bucket):
+                self.config["bindings"]["sales"]["manifest"] = f"s3://{bucket}/{KEY}"
+                self.write()
+                with self.assertRaisesRegex(MigrationError, "manifest"):
+                    config_from(self.config_path)
+        # Legacy us-east-1 buckets may contain uppercase letters and underscores.
+        self.config["bindings"]["sales"]["manifest"] = f"s3://Legacy_Reporting/{KEY}"
+        self.write()
+        config_from(self.config_path)
+
+    def test_encrypted_bundle_exits_cleanly(self):
+        self.write()
+
+        def encrypt(data, index):
+            data[index] |= 1
+
+        self.patch_first_member(6, 8, encrypt)
+        code, errors = self.plan_cli()
+        self.assertEqual(code, 1)
+        self.assertIn("is encrypted", errors)
+
+    def test_unsupported_compression_exits_cleanly(self):
+        self.write()
+
+        def unknown_method(data, index):
+            data[index:index + 2] = (99).to_bytes(2, "little")
+
+        self.patch_first_member(8, 10, unknown_method)
+        code, errors = self.plan_cli()
+        self.assertEqual(code, 1)
+        self.assertIn("unsupported compression method", errors)
+
+    def test_nested_bundle_file_is_named_in_the_error(self):
+        self.write()
+        with ZipFile(self.bundle, "a") as archive:
+            archive.writestr("dataset/base/refreshSchedule/daily.json", "{}")
+        with self.assertRaisesRegex(MigrationError, "nested file dataset/base/refreshSchedule/daily.json"):
+            build_plan(self.bundle, config_from(self.config_path))

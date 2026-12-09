@@ -52,6 +52,27 @@ def quicksight(session):
     return https_client(session, "quicksight", config=Config(retries={"total_max_attempts": 1}))
 
 
+def quicksight_reader(session):
+    # Describe calls are read-only, so retry throttling and transient faults.
+    return https_client(session, "quicksight", config=Config(retries={"mode": "standard", "total_max_attempts": 8}))
+
+
+def job_errors(response, limit=5):
+    """Summarise a failed job's errors, including the text AWS returned."""
+    entries = [entry for entry in response.get("Errors") or [] if isinstance(entry, dict)]
+    details = []
+    for entry in entries[:limit]:
+        detail = str(entry.get("Type") or "unspecified")
+        if entry.get("Arn"):
+            detail += f" on {entry['Arn']}"
+        if entry.get("Message"):
+            detail += f": {str(entry['Message'])[:300]}"
+        details.append(detail)
+    if len(entries) > limit:
+        details.append(f"{len(entries) - limit} more")
+    return details
+
+
 def wait_for_job(describe, job_id, timeout, interval):
     deadline = time.monotonic() + timeout
     while True:
@@ -68,8 +89,8 @@ def wait_for_job(describe, job_id, timeout, interval):
             if status == "SUCCESSFUL":
                 return response
             if status not in ACTIVE:
-                kinds = sorted({entry.get("Type", "unspecified") for entry in response.get("Errors", [])})
-                detail = f" ({', '.join(kinds)})" if kinds else ""
+                details = job_errors(response)
+                detail = f" ({'; '.join(details)})" if details else ""
                 raise MigrationError(f"job {job_id} ended with {status}{detail}")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -119,9 +140,13 @@ def download_bundle(url, output):
 def export_bundle(config, output, timeout, interval, job_id=None):
     if output.exists():
         raise MigrationError(f"output already exists: {output}")
+    # Check the destination before starting a job that is only useful if it can be saved.
+    if not output.parent.is_dir():
+        raise MigrationError(f"output directory does not exist: {output.parent}")
     source = Environment.parse(config["source"], "source")
     session = connect(source)
     client = quicksight(session)
+    reader = quicksight_reader(session)
     partition = session.get_partition_for_region(source.region)
     arns = [
         f"arn:{partition}:quicksight:{source.region}:{source.account_id}:dashboard/{dashboard_id}"
@@ -139,7 +164,7 @@ def export_bundle(config, output, timeout, interval, job_id=None):
             ExportFormat="QUICKSIGHT_JSON",
         )
     result = wait_for_job(
-        lambda: client.describe_asset_bundle_export_job(
+        lambda: reader.describe_asset_bundle_export_job(
             AwsAccountId=source.account_id, AssetBundleExportJobId=job_id
         ),
         job_id, timeout, interval,
@@ -225,11 +250,12 @@ def apply_plan(bundle, plan, timeout, interval, *, approval, trusted_key):
     verify_signature(kms, claims, signature)
     permissions = permission_rules(plan, target)
     client = quicksight(session)
+    reader = quicksight_reader(session)
     job_id = "qsm-" + plan["plan_id"]
     request = {"AwsAccountId": target.account_id, "AssetBundleImportJobId": job_id}
     print(f"Import job {job_id} in {target.account_id}/{target.region}", flush=True)
     try:
-        client.describe_asset_bundle_import_job(**request)
+        reader.describe_asset_bundle_import_job(**request)
     except ClientError as exc:
         if exc.response["Error"]["Code"] != "ResourceNotFoundException":
             raise
@@ -245,8 +271,8 @@ def apply_plan(bundle, plan, timeout, interval, *, approval, trusted_key):
         except ClientError as start_error:
             if start_error.response["Error"]["Code"] not in {"ResourceExistsException", "ConflictException"}:
                 raise
-    wait_for_job(lambda: client.describe_asset_bundle_import_job(**request), job_id, timeout, interval)
-    return verify_deployment(client, target, plan, permissions)
+    wait_for_job(lambda: reader.describe_asset_bundle_import_job(**request), job_id, timeout, interval)
+    return verify_deployment(reader, target, plan, permissions)
 
 
 def verify_bindings(client, target, expected, *, roles=None):
@@ -332,7 +358,7 @@ def verify_permissions(client, target, rules):
 def verify_plan(plan):
     target = Environment.parse(plan["target"], "target")
     permissions = permission_rules(plan, target)
-    return verify_deployment(quicksight(connect(target)), target, plan, permissions)
+    return verify_deployment(quicksight_reader(connect(target)), target, plan, permissions)
 
 
 def verify_deployment(client, target, plan, permissions):
