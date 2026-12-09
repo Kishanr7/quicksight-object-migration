@@ -16,7 +16,7 @@ from .model import (
     bundle_digest, dataset_links, inspect_bundle_inventory, object_fields, plan_digest,
     read_json, resource_id, source_destination, planned_source_type, text,
 )
-from .preflight import load_bundle, manifest_location, references
+from .preflight import load_bundle, manifest_location, promotion_roots, references
 from .preview import describe_target, target_assets
 
 
@@ -145,9 +145,10 @@ def restore_payload(bundle, metadata, target, config):
     restore = {"forward_plan_id": metadata["plan_id"], "left_in_place": metadata["left_in_place"],
                "exported_assets": metadata["exported_assets"], "dashboard_versions": metadata["dashboard_versions"],
                "dashboard_datasets": {}, "dataset_links": {}}
-    for key, dashboard in assets["dashboard"].items():
-        restore["dashboard_datasets"][key] = sorted({resource_id(arn, "dataset", target)
-                                                   for arn in references(dashboard, "dataSetArn")})
+    for kind, key, asset in promotion_roots(assets):
+        restore.setdefault(kind + "_datasets", {})[key] = sorted({
+            resource_id(arn, "dataset", target) for arn in references(asset, "dataSetArn")
+        })
     tables = {}
     athena = {key for key, source in assets["datasource"].items() if source.get("type") == "ATHENA"}
     sql_types = {k: v["type"] for k, v in assets["datasource"].items() if v.get("type") in SQL_ENGINES}
@@ -219,7 +220,6 @@ def validate_restore(bundle, plan):
 
 PERMISSION_READERS = {kind: (stem, operation) for kind, stem, operation in PERMISSION_ASSETS.values()}
 PERMISSION_READERS.update({
-    "analysis": ("Analysis", "describe_analysis_permissions"),
     "folder": ("Folder", "describe_folder_permissions"),
     "topic": ("Topic", "describe_topic_permissions"),
 })
@@ -279,12 +279,13 @@ def verify_restore(client, target, plan, refresh_inputs, *, allow_extra_grants=F
                     or kind != source.get("Type") or source_destination(kind, current) != source_destination(kind, planned)
                     or "RoleArn" in planned and current.get("RoleArn") != planned["RoleArn"]):
                 raise MigrationError(f"{label}: restored data source binding differs from backup")
-        elif method == "describe_dashboard":
-            version = response["Dashboard"]["Version"]
+        elif method in ("describe_dashboard", "describe_analysis"):
+            kind = label.split("/", 1)[0]
+            version = response["Analysis"] if kind == "analysis" else response["Dashboard"]["Version"]
             datasets = sorted({resource_id(arn, "dataset", target) for arn in version["DataSetArns"]})
-            if (datasets != restore["dashboard_datasets"][params["DashboardId"]] or version.get("Errors")
+            if (datasets != restore[kind + "_datasets"][params[kind.title() + "Id"]] or version.get("Errors")
                     or version.get("Status") not in {"CREATION_SUCCESSFUL", "UPDATE_SUCCESSFUL"}):
-                raise MigrationError(f"{label}: restored dashboard is unhealthy or its datasets differ")
+                raise MigrationError(f"{label}: restored {kind} is unhealthy or its datasets differ")
         elif method == "describe_data_set":
             data = response["DataSet"]
             key = params["DataSetId"]

@@ -38,6 +38,17 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(observed - actions, set())
         self.assertEqual(actions, doctor.QS_ACTIONS)
 
+    def test_analysis_permissions_by_step(self):
+        config = {**CONFIG, "prefix": "prod-", "analysis_ids": ["authors"], "override_permissions": {
+            "Analyses": [{"AnalysisIds": ["*"], "Permissions": {"Actions": ["quicksight:DescribeAnalysis"],
+                         "Principals": [arn("group", "default/authors", TARGET)]}}]}}
+        for step, actions in (("export", ["DescribeAnalysis"]), ("verify", ["DescribeAnalysis", "DescribeAnalysisPermissions"]),
+                              ("apply", ["CreateAnalysis", "UpdateAnalysis", "DeleteAnalysis", "UpdateAnalysisPermissions"])):
+            pairs, _, _ = doctor.requirements(step, config, None, ENV, "aws", None)
+            target_id = "authors" if step == "export" else "prod-authors"
+            for action in actions:
+                self.assertIn(("quicksight:" + action, arn("analysis", target_id, TARGET)), pairs)
+
     def test_exact_resources_and_role_context(self):
         plan = {"plan_id": "reviewed", "bundle_sha256": "digest", "staging_bucket": "stage",
                 "planned_assets": ["dashboard/board.json", "dataset/data.json", "datasource/sales.json",

@@ -33,6 +33,8 @@ STAGING_BUCKET = "destination-staging"
 QA_APPROVAL_KEY = TRUSTED_KEY[:-1] + "9"
 VIEWER_ACTIONS = ["quicksight:DescribeDashboard", "quicksight:ListDashboardVersions", "quicksight:QueryDashboard"]
 SANDBOX_RESOURCES = {
+    "analyses": ("Analyses", "Analysis", "analysis", {"operations"}),
+    "themes": ("Themes", "Theme", "theme", {"brand"}),
     "dashboards": ("Dashboards", "Dashboard", "dashboard", {"operations"}),
     "data-sets": ("DataSets", "DataSet", "dataset", {"sales", "base"}),
     "data-sources": ("DataSources", "DataSource", "datasource", {"sales"}),
@@ -372,6 +374,14 @@ class Handler(BaseHTTPRequestHandler):
         if suffix == "permissions":
             return self.read_permissions(resource, asset_id, job)
         self.server.operations.append((resource, asset_id))
+        if resource == "analyses":
+            source = {"Arn": arn("analysis", asset_id, TARGET), "Status": "UPDATE_SUCCESSFUL",
+                      "DataSetArns": [arn("dataset", prefix + "sales", TARGET)]}
+            if self.server.drift == "analysis-errors":
+                source["Errors"] = [{"Type": "DATA_SET_NOT_FOUND", "Message": "missing dataset"}]
+            return self.respond({"Analysis": source})
+        if resource == "themes":
+            return self.respond({"Theme": {"Arn": arn("theme", asset_id, TARGET)}})
         if resource == "dashboards":
             dataset_account = SOURCE if self.server.drift == "foreign" else TARGET
             version = {
@@ -579,6 +589,76 @@ class WireTests(unittest.TestCase):
                 archive.writestr(name + ".json", json.dumps(assets[name]))
         self.server.backup_bundle = buffer.getvalue()
         return self.root / "snapshots"
+
+    def test_analysis_only_promotion_and_partial_restore_with_theme(self):
+        del self.settings["dashboard_ids"]
+        self.settings["analysis_ids"] = ["operations"]
+        self.settings["override_permissions"] = {"Analyses": [{"AnalysisIds": ["operations"], "Permissions": {
+            "Principals": [arn("group", "default/authors", TARGET)], "Actions": ["quicksight:DescribeAnalysis"]}}]}
+        assets = fixture_assets()
+        definition = assets.pop("dashboard/operations")["definition"]
+        assets["analysis/operations"] = {"analysisId": "operations", "definition": definition}
+        assets["theme/brand"] = {"themeId": "brand"}
+        self.prepare(assets=assets)
+        self.export()
+        export, = self.server.calls("export")
+        self.assertEqual(export["ResourceArns"], [arn("analysis", "operations")])
+        self.assertTrue(export["IncludeAllDependencies"])
+        output = self.plan_bundle().stdout
+        self.assertIn("analysis/operations -> sales -> base -> sales", output)
+        self.assertIn("Theme: theme/brand.json", output)
+        plan = json.loads(self.plan.read_text())
+        self.assertEqual(set(plan["expected_bindings"]), {"analysis/operations"})
+        self.assertIn("theme/brand.json", plan["planned_assets"])
+        self.sign()
+
+        self.server.preexisting = {("analyses", "operations"): {"Analysis": {"Arn": arn("analysis", "operations", TARGET)}},
+                                   ("themes", "brand"): {"Theme": {"Arn": arn("theme", "brand", TARGET)}}}
+        preview = self.run_cli("diff", "--plan", self.plan).stdout
+        self.assertIn("REPLACE analysis/operations", preview)
+        self.assertIn("REPLACE theme/brand", preview)
+        buffer = io.BytesIO()
+        with ZipFile(buffer, "w") as archive:
+            archive.writestr("analysis/operations.json", json.dumps({"analysisId": "operations", "definition":
+                             fixture_assets(TARGET)["dashboard/operations"]["definition"]}))
+            archive.writestr("theme/brand.json", json.dumps(assets["theme/brand"]))
+        self.server.backup_bundle = buffer.getvalue()
+        snapshots = self.root / "snapshots"
+        self.assertIn("Verified 1 S3 manifest binding", self.apply("--backup", snapshots).stdout)
+        backup, = self.server.calls("backup-export")
+        self.assertEqual(set(backup["ResourceArns"]), {arn("analysis", "operations", TARGET), arn("theme", "brand", TARGET)})
+        self.assertTrue(self.server.calls("analyses-permissions"))
+        self.assertFalse(self.server.calls("dashboards"))
+        self.server.drift = "analysis-errors"
+        self.run_cli("verify", "--plan", self.plan, fail="analysis is not healthy")
+        self.server.drift = None
+
+        self.bundle, = snapshots.glob("*.qs")
+        self.plan = self.root / "restore.json"
+        self.approval = self.root / "restore.approval"
+        self.run_cli("restore-plan", "--backup", self.bundle, "--config", self.config, "--output", self.plan)
+        self.assertEqual(json.loads(self.plan.read_text())["restore"]["analysis_datasets"], {"operations": ["sales"]})
+        self.sign()
+        self.assertIn("Verified 2 restored asset(s)", self.apply().stdout)
+        self.server.drift = "analysis-errors"
+        self.run_cli("verify", "--plan", self.plan, fail="restored analysis is unhealthy")
+
+    def test_analysis_and_dashboard_can_share_id_and_prefixed_dataset(self):
+        self.settings.update(analysis_ids=["operations"], prefix="prod-")
+        assets = fixture_assets()
+        assets["analysis/operations"] = {"definition": assets["dashboard/operations"]["definition"]}
+        self.prepare(assets=assets)
+        self.export()
+        export, = self.server.calls("export")
+        self.assertEqual(export["ResourceArns"], [arn("dashboard", "operations"), arn("analysis", "operations")])
+        output = self.plan_bundle().stdout
+        for key in ("prod-operations", "analysis/prod-operations"):
+            self.assertIn(key + " -> prod-sales -> prod-base -> prod-sales", output)
+        self.sign()
+        self.assertIn("Verified 2 S3 manifest binding(s)", self.apply().stdout)
+        self.assertEqual(self.server.calls("data-sets"), ["prod-sales", "prod-base"])
+        self.assertEqual(self.server.calls("analyses"), ["prod-operations"])
+        self.assertEqual(self.server.calls("dashboards"), ["prod-operations"])
 
     def test_backup_exports_replacements_before_import_and_signed_restore(self):
         directory = self.prepare_partial_backup()

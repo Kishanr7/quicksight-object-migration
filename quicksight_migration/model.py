@@ -8,12 +8,13 @@ import time
 from dataclasses import dataclass
 
 from .sql import SQL_ENGINES, SQL_PARAMETERS, sql_override
-from .preflight import check_bundle, load_bundle, open_bundle, references, unique_fields
+from .preflight import check_bundle, load_bundle, open_bundle, promotion_roots, references, unique_fields
 
 
 BODY_LIMIT = 20 * 1024 * 1024
 STAGED_LIMIT = 1024 * 1024 * 1024
 PERMISSION_ASSETS = {
+    "Analyses": ("analysis", "Analysis", "describe_analysis_permissions"),
     "Dashboards": ("dashboard", "Dashboard", "describe_dashboard_permissions"),
     "DataSets": ("dataset", "DataSet", "describe_data_set_permissions"),
     "DataSources": ("datasource", "DataSource", "describe_data_source_permissions"),
@@ -153,8 +154,8 @@ def config_from(path):
     raw = read_json(path)
     athena_settings = {key for key in raw if key.startswith("athena_")} if isinstance(raw, dict) else set()
     config = object_fields(
-        raw, "configuration", ("source", "target", "dashboard_ids", "bindings"),
-        ("prefix", "override_permissions", "staging_bucket", "approval", "sql_custom_sql", *athena_settings),
+        raw, "configuration", ("source", "target", "bindings"),
+        ("dashboard_ids", "analysis_ids", "prefix", "override_permissions", "staging_bucket", "approval", "sql_custom_sql", *athena_settings),
     )
     approval_mode(config)
     source = Environment.parse(config["source"], "source")
@@ -167,12 +168,17 @@ def config_from(path):
     if source.key() == target.key() and not prefix:
         raise MigrationError("same-account, same-region migrations require a target prefix")
 
-    ids = config["dashboard_ids"]
-    if not isinstance(ids, list) or not 1 <= len(ids) <= 100:
-        raise MigrationError("dashboard_ids must contain 1 to 100 dashboard IDs")
-    ids = [identifier(item, "dashboard ID") for item in ids]
-    if len(ids) != len(set(ids)):
-        raise MigrationError("dashboard_ids contains duplicates")
+    for kind in ("dashboard", "analysis"):
+        field = kind + "_ids"
+        ids = config.get(field, [])
+        if not isinstance(ids, list):
+            raise MigrationError(f"{field} must be a list")
+        validated = [identifier(item, kind + " ID") for item in ids]
+        if len(validated) != len(set(validated)):
+            raise MigrationError(f"{field} contains duplicates")
+    count = len(config.get("dashboard_ids", [])) + len(config.get("analysis_ids", []))
+    if not 1 <= count <= 100:
+        raise MigrationError("dashboard_ids and analysis_ids must contain 1 to 100 IDs in total")
     bindings = config["bindings"]
     if not isinstance(bindings, dict) or not bindings:
         raise MigrationError("bindings must map source data source IDs to target connection settings")
@@ -501,11 +507,13 @@ def build_plan(bundle, config):
         raise MigrationError("bundles over 20 MiB require a target-account staging_bucket")
     digest = bundle_digest(bundle)
     assets = load_bundle(bundle)
-    if set(assets["dashboard"]) != set(config["dashboard_ids"]):
+    if set(assets["dashboard"]) != set(config.get("dashboard_ids", [])):
         raise MigrationError("bundle dashboards must exactly match dashboard_ids")
+    if set(assets["analysis"]) != set(config.get("analysis_ids", [])):
+        raise MigrationError("bundle analyses must exactly match analysis_ids")
     if set(assets["datasource"]) != set(config["bindings"]):
         raise MigrationError("bindings must exactly match the bundle's data source IDs")
-    for kind in ("dashboard", "dataset", "datasource"):
+    for kind in ("dashboard", "analysis", "dataset", "datasource"):
         for asset_id in assets[kind]:
             identifier(prefix + asset_id, f"target {kind} ID")
     overrides = {}
@@ -565,17 +573,17 @@ def build_plan(bundle, config):
 
     expected = {}
     seen_sources = set()
-    for dashboard_id, dashboard in sorted(assets["dashboard"].items()):
+    for kind, asset_id, root in promotion_roots(assets):
         paths = walk_paths(
-            [resource_id(arn, "dataset", source) for arn in references(dashboard, "dataSetArn")], links
+            [resource_id(arn, "dataset", source) for arn in references(root, "dataSetArn")], links
         )
         if not paths:
-            raise MigrationError(f"dashboard {dashboard_id} has no data source binding to verify")
+            raise MigrationError(f"{kind} {asset_id} has no data source binding to verify")
         seen_sources.update(path[-1] for path in paths)
         bindings = []
         for path in paths:
             binding = config["bindings"][path[-1]]
-            expected_binding = {"path": [prefix + asset_id for asset_id in path]}
+            expected_binding = {"path": [prefix + node_id for node_id in path]}
             if prefix + path[-1] in sql_types:
                 expected_binding["type"] = sql_types[prefix + path[-1]].lower()
             elif binding.get("type") == "athena":
@@ -583,9 +591,10 @@ def build_plan(bundle, config):
             else:
                 expected_binding["manifest"] = binding["manifest"]
             bindings.append(expected_binding)
-        expected[prefix + dashboard_id] = bindings
+        expected[("analysis/" if kind == "analysis" else "") + prefix + asset_id] = bindings
     if seen_sources != set(config["bindings"]):
-        raise MigrationError("bundle contains data sources outside the selected dashboard paths")
+        roots = "dashboard and analysis" if assets["analysis"] else "dashboard"
+        raise MigrationError(f"bundle contains data sources outside the selected {roots} paths")
     athena_sources = {key for key, binding in config["bindings"].items() if binding.get("type") == "athena"}
     athena_tables = {}
     sql_tables = {}

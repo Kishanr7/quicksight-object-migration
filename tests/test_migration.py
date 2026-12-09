@@ -217,6 +217,41 @@ class MigrationTests(unittest.TestCase):
             code = main([str(item) for item in arguments])
         return code, output.getvalue(), errors.getvalue()
 
+    def test_analysis_selection_validation(self):
+        self.config["dashboard_ids"] = []
+        for ids in ([], "bad", ["a/b"], ["duplicate", "duplicate"], list(map(str, range(101)))):
+            with self.subTest(ids=ids):
+                self.config["analysis_ids"] = ids
+                self.write_config()
+                with self.assertRaises(MigrationError):
+                    config_from(self.config_path)
+        self.config.update(analysis_ids=["a"], dashboard_ids=list(map(str, range(100))))
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "100 IDs in total"):
+            config_from(self.config_path)
+
+    def test_analysis_plan_requires_selected_assets_and_valid_dataset_paths(self):
+        assets = fixture_assets()
+        assets["analysis/authors"] = {"definition": {"dataSetIdentifierDeclarations": [
+            {"dataSetArn": arn("dataset", "absent")}]}}
+        self.write_bundle(assets)
+        with self.assertRaisesRegex(MigrationError, "exactly match analysis_ids"):
+            self.plan()
+        self.config["analysis_ids"] = ["authors"]
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "analysis authors -> dataset absent: missing"):
+            self.plan()
+
+    def test_verify_unhealthy_analysis_status(self):
+        target = Environment(TARGET, REGION)
+        client = aws_client("quicksight")
+        with Stubber(client) as stub:
+            stub.add_response("describe_analysis", {"Analysis": {"Arn": arn("analysis", "authors", TARGET),
+                              "Status": "UPDATE_FAILED"}}, {"AwsAccountId": TARGET, "AnalysisId": "authors"})
+            with self.assertRaisesRegex(MigrationError, "analysis authors: analysis is not healthy"):
+                verify_bindings(client, target, {"analysis/authors": []})
+            stub.assert_no_pending_responses()
+
     def test_existing_plan_payloads_match_main(self):
         # Digests of the stable fields produced by main (6537817) with these same fixtures.
         def stable_digest():

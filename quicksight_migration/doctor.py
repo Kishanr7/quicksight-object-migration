@@ -66,7 +66,10 @@ def inventory(config, plan, source):
             assets[kind].add(asset_id)
     elif plan:
         for dashboard, bindings in plan["expected_bindings"].items():
-            assets["dashboard"].add(dashboard)
+            if dashboard.startswith("analysis/"):
+                assets["analysis"].add(dashboard.removeprefix("analysis/"))
+            else:
+                assets["dashboard"].add(dashboard)
             for binding in bindings:
                 assets["dataset"].update(binding["path"][:-1])
                 assets["datasource"].add(binding["path"][-1])
@@ -76,7 +79,8 @@ def inventory(config, plan, source):
                 assets[kind] = {asset.removeprefix(original_prefix) for asset in ids}
         unknown.append("legacy plan has no complete asset inventory")
     else:
-        assets["dashboard"].update(prefix + key for key in config["dashboard_ids"])
+        for kind in ("dashboard", "analysis"):
+            assets[kind].update(prefix + key for key in config.get(kind + "_ids", []))
         assets["datasource"].update(prefix + key for key in config["bindings"])
         assets["dataset"].add(prefix + "*")
         unknown.append("dependency inventory unavailable; supply --plan")
@@ -122,7 +126,7 @@ def requirements(step, config, plan, env, partition, key):
         name = ASSETS[kind]
         for arn in arns:
             if step in ("export", "backup", "plan") or deploy or (verify and (
-                    kind in ("dashboard", "datasource", "dataset") or settings.get("restore"))):
+                    kind in ("dashboard", "analysis", "datasource", "dataset") or settings.get("restore"))):
                 qs("Describe" + name, arn)
             if kind == "dataset" and (source or step == "backup" or deploy):
                 qs("DescribeDataSetRefreshProperties", arn)
@@ -170,9 +174,10 @@ def requirements(step, config, plan, env, partition, key):
                     qs(action, base + "datasource/" + source_id)
             for parent in parents:
                 qs("PassDataSet", base + "dataset/" + parent)
-        for datasets in restored.get("dashboard_datasets", {}).values():
-            for dataset in datasets:
-                qs("PassDataSet", base + "dataset/" + dataset)
+        for field in ("dashboard_datasets", "analysis_datasets"):
+            for datasets in restored.get(field, {}).values():
+                for dataset in datasets:
+                    qs("PassDataSet", base + "dataset/" + dataset)
 
     if verify:
         if plan and "override_permissions" in plan:

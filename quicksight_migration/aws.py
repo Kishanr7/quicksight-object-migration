@@ -154,8 +154,8 @@ def export_bundle(config, output, timeout, interval, job_id=None):
     reader = quicksight_reader(session)
     partition = session.get_partition_for_region(source.region)
     arns = [
-        f"arn:{partition}:quicksight:{source.region}:{source.account_id}:dashboard/{dashboard_id}"
-        for dashboard_id in config["dashboard_ids"]
+        f"arn:{partition}:quicksight:{source.region}:{source.account_id}:{kind}/{asset_id}"
+        for kind in ("dashboard", "analysis") for asset_id in config.get(kind + "_ids", [])
     ]
     export_assets(client, reader, source, arns, output, timeout, interval, job_id=job_id)
 
@@ -375,22 +375,29 @@ def verify_bindings(client, target, expected, *, roles=None, athena_tables=None,
                 refresh_inputs[dataset_id] = (data.get("ImportMode"), parents)
         return datasets[dataset_id]
 
-    for dashboard_id, bindings in sorted(expected.items()):
-        dashboard = client.describe_dashboard(**account, DashboardId=dashboard_id)["Dashboard"]
-        if resource_id(dashboard["Arn"], "dashboard", target) != dashboard_id:
-            raise MigrationError(f"AWS returned an unexpected dashboard for {dashboard_id}")
-        version = dashboard["Version"]
+    for key, bindings in sorted(expected.items()):
+        if key.startswith("analysis/"):
+            kind, asset_id = key.split("/", 1)
+            asset = client.describe_analysis(**account, AnalysisId=asset_id)["Analysis"]
+            version = asset
+        else:
+            kind, asset_id = "dashboard", key
+            asset = client.describe_dashboard(**account, DashboardId=asset_id)["Dashboard"]
+            version = asset["Version"]
+        if resource_id(asset["Arn"], kind, target) != asset_id:
+            raise MigrationError(f"AWS returned an unexpected {kind} for {asset_id}")
         if version.get("Errors") or version.get("Status") not in {"CREATION_SUCCESSFUL", "UPDATE_SUCCESSFUL"}:
-            failures.append(f"dashboard {dashboard_id}: published version is not healthy")
+            reason = "analysis is not healthy" if kind == "analysis" else "published version is not healthy"
+            failures.append(f"{kind} {asset_id}: {reason}")
             continue
         actual_paths = set(walk_paths(
             [resource_id(arn, "dataset", target) for arn in version["DataSetArns"]], links
         ))
         expected_paths = {tuple(binding["path"]): binding for binding in bindings}
         for path in sorted(actual_paths - expected_paths.keys()):
-            failures.append(f"dashboard {dashboard_id}: unexpected binding {' -> '.join(path)}")
+            failures.append(f"{kind} {asset_id}: unexpected binding {' -> '.join(path)}")
         for path, binding in sorted(expected_paths.items()):
-            label = f"dashboard {dashboard_id} -> {' -> '.join(path)}"
+            label = f"{kind} {asset_id} -> {' -> '.join(path)}"
             if path not in actual_paths:
                 failures.append(f"{label}: planned binding is missing")
                 continue
@@ -403,21 +410,21 @@ def verify_bindings(client, target, expected, *, roles=None, athena_tables=None,
                     raise MigrationError(f"data source {source_id} is not healthy")
                 sources[source_id] = data
             data = sources[source_id]
-            kind = binding.get("type", "s3").upper()
-            if data.get("Type") != kind:
-                failures.append(f"{label}: expected type {kind}, found {data.get('Type')}")
+            engine = binding.get("type", "s3").upper()
+            if data.get("Type") != engine:
+                failures.append(f"{label}: expected type {engine}, found {data.get('Type')}")
                 continue
             if sql_overrides and source_id in sql_overrides:
-                for field, actual, wanted in connection_comparisons(kind, sql_overrides[source_id], data):
+                for field, actual, wanted in connection_comparisons(engine, sql_overrides[source_id], data):
                     if actual != wanted:
                         failures.append(f"{label}: {field} expected {wanted}, found {actual}")
                 checked += 1
                 continue
-            params = data.get("DataSourceParameters", {}).get(SOURCE_PARAMETERS[kind], {})
+            params = data.get("DataSourceParameters", {}).get(SOURCE_PARAMETERS[engine], {})
             if roles and source_id in roles and params.get("RoleArn") != roles[source_id]:
-                raise MigrationError(f"{label}: {kind} access role differs from the plan")
-            actual = source_destination(kind, params)
-            destination = binding["work_group"] if kind == "ATHENA" else binding["manifest"]
+                raise MigrationError(f"{label}: {engine} access role differs from the plan")
+            actual = source_destination(engine, params)
+            destination = binding["work_group"] if engine == "ATHENA" else binding["manifest"]
             if actual != destination:
                 failures.append(f"{label}: expected {destination}, found {actual or '(none)'}")
             else:
