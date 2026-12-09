@@ -156,6 +156,28 @@ class BackupBindingTests(unittest.TestCase):
             self.assertEqual(verify_restore(client, target, plan, None), 1)
             stub.assert_no_pending_responses()
 
+    def test_legacy_sql_backup_requires_archived_secret_and_vpc(self):
+        from quicksight_migration.backup import backed_up_binding
+        target = Environment(TARGET, REGION)
+        source = {"type": "REDSHIFT", "dataSourceParameters": {
+            "redshiftParameters": {"clusterId": "warehouse", "database": "sales"}}}
+        with self.assertRaisesRegex(MigrationError, "missing or inconsistent archived secret ARN"):
+            backed_up_binding("sales", source, target)
+        secret = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:previous"
+        source["credentials"] = {"secretArn": secret}
+        with self.assertRaisesRegex(MigrationError, "missing archived VPC"):
+            backed_up_binding("sales", source, target)
+        vpc = arn("vpcConnection", "original", TARGET)
+        source["vpcConnectionProperties"] = {"vpcConnectionArn": vpc}
+        old = backed_up_binding("sales", source, target)
+        self.assertEqual(old["Credentials"], {"SecretArn": secret})
+        self.assertEqual(old["VpcConnectionProperties"], {"VpcConnectionArn": vpc})
+        recorded = {"secret_arn": None, "vpc_connection_arn": None}
+        self.assertEqual(backed_up_binding("sales", source, target, recorded), old)
+        recorded["vpc_connection_arn"] = vpc + "-changed"
+        with self.assertRaisesRegex(MigrationError, "archived and live VPC connection ARNs differ"):
+            backed_up_binding("sales", source, target, recorded)
+
     def test_unsupported_backup_bindings_name_the_source(self):
         from quicksight_migration.backup import backed_up_binding
         for source in ({"type": "MYSQL"}, {"type": "ATHENA", "dataSourceParameters": {

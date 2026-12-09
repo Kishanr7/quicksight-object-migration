@@ -65,19 +65,27 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
         raise MigrationError("; ".join(unknown))
     found, created, versions = {}, [], {}
     analyses = {}
+    sql_connections = {}
     for label, method, params, _ in assets:
         response = describe_target(reader, target, method, params)
         if response is None:
             created.append(label)
             continue
         found[label] = asset_arn(response, label, target)
+        if method == "describe_data_source" and response["DataSource"].get("Type") in SQL_ENGINES:
+            data = response["DataSource"]
+            sql_connections[label] = {
+                "secret_arn": data.get("SecretArn"),
+                "vpc_connection_arn": data.get("VpcConnectionProperties", {}).get("VpcConnectionArn"),
+            }
         if method == "describe_analysis":
             analyses[label] = response["Analysis"]
         if method == "describe_dashboard":
             versions[label] = response["Dashboard"]["Version"]["VersionNumber"]
     if previous is not None:
         if (found != previous["exported_assets"] or sorted(created) != sorted(previous["left_in_place"])
-                or versions != previous["dashboard_versions"]):
+                or versions != previous["dashboard_versions"]
+                or ("sql_connections" in previous and sql_connections != previous["sql_connections"])):
             raise MigrationError("target changed since the backup; use another --backup directory")
         check_snapshot(reader, target, analyses, previous, reviewed)
         print(f"Reusing backup {archive} sha256 {previous['bundle_sha256']} (taken {taken})", flush=True)
@@ -93,7 +101,7 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
         digest = bundle_digest(candidate)
         metadata = {"plan_id": plan["plan_id"], "target": plan["target"], "bundle_sha256": digest,
                     "exported_assets": found, "exported_at": int(time.time()), "dashboard_versions": versions,
-                    "left_in_place": created}
+                    "left_in_place": created, "sql_connections": sql_connections}
         if "staging_bucket" in plan:
             metadata["staging_bucket"] = plan["staging_bucket"]
         # Check that this artifact can produce a restore plan before starting the forward import.
@@ -143,11 +151,11 @@ def check_analysis_dependencies(asset_id, analysis, restore):
         raise MigrationError(f"analysis {asset_id}: theme or topics differ from backup")
 
 
-def backed_up_binding(source_id, source, target=None):
+def backed_up_binding(source_id, source, target=None, recorded=None):
     kind = source.get("type")
     try:
         if kind in SQL_ENGINES:
-            return archived_sql_override(source_id, source, target)
+            return archived_sql_override(source_id, source, target, recorded)
         if kind not in SOURCE_PARAMETERS:
             raise ValueError(f"unsupported type {kind!r}")
         field = SOURCE_PARAMETERS[kind]
@@ -183,10 +191,23 @@ def restore_payload(bundle, metadata, target, config):
     parents = {}
     grants = {}
     inventory = inspect_bundle_inventory(bundle, assets["dataset"], schedule_parents=parents, restore_permissions=grants)
-    bindings = [backed_up_binding(key, source, target) for key, source in sorted(assets["datasource"].items())]
+    sql_types = {k: v["type"] for k, v in assets["datasource"].items() if v.get("type") in SQL_ENGINES}
+    connections = {}
+    if "sql_connections" in metadata:
+        connections = object_fields(metadata["sql_connections"], "sql_connections", [f"datasource/{k}" for k in sql_types])
+        for label, values in connections.items():
+            object_fields(values, label, ["secret_arn", "vpc_connection_arn"])
+            for field, value in values.items():
+                if value is not None:
+                    text(value, f"{label} {field}")
+    bindings = [backed_up_binding(key, source, target, connections.get(f"datasource/{key}"))
+                for key, source in sorted(assets["datasource"].items())]
     restore = {"forward_plan_id": metadata["plan_id"], "left_in_place": metadata["left_in_place"],
                "exported_assets": metadata["exported_assets"], "dashboard_versions": metadata["dashboard_versions"],
                "dashboard_datasets": {}, "dataset_links": {}}
+    if connections:
+        # Sign and apply rederive the restore overrides from the bundle and these reviewed observations.
+        restore["sql_connections"] = connections
     for kind, key, asset in promotion_roots(assets):
         restore.setdefault(kind + "_datasets", {})[key] = sorted({
             resource_id(arn, "dataset", target) for arn in references(asset, "dataSetArn")
@@ -206,7 +227,6 @@ def restore_payload(bundle, metadata, target, config):
             restore.setdefault("analysis_topics", {})[key] = sorted(topic_arns)
     tables = {}
     athena = {key for key, source in assets["datasource"].items() if source.get("type") == "ATHENA"}
-    sql_types = {k: v["type"] for k, v in assets["datasource"].items() if v.get("type") in SQL_ENGINES}
     for key, dataset in assets["dataset"].items():
         restore["dataset_links"][key] = [sorted(group) for group in dataset_links(dataset, target)]
         queries = sql_queries(dataset, target, athena | sql_types.keys(), dataset_id=key, relational_sources=sql_types, include_external=True)
