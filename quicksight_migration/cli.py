@@ -81,9 +81,9 @@ def print_verified(plan, checked):
     if "restore" in plan:
         print(f"Verified {checked} restored asset(s).", flush=True)
         return
-    has_athena = any(binding.get("type") == "athena"
+    has_sql = bool(plan.get("sql_types")) or any(binding.get("type") == "athena"
                      for bindings in plan["expected_bindings"].values() for binding in bindings)
-    label = "data source" if has_athena else "S3 manifest"
+    label = "data source" if has_sql else "S3 manifest"
     print(f"Verified {checked} {label} binding(s).")
     if "override_permissions" in plan:
         print("Verified the approved QuickSight permission overrides.")
@@ -113,16 +113,33 @@ def main(argv=None):
             print(f"Bundle contains {len(plan['planned_assets'])} asset file(s).")
             for dashboard, bindings in sorted(plan["expected_bindings"].items()):
                 for binding in bindings:
-                    destination = (f"Athena work group {binding['work_group']}"
-                                   if binding.get("type") == "athena" else binding["manifest"])
+                    source_id = binding["path"][-1]
+                    if source_id in plan.get("sql_types", {}):
+                        override = next(item for item in plan["override_parameters"]["DataSources"]
+                                        if item["DataSourceId"] == source_id)
+                        params = next(iter(override["DataSourceParameters"].values()))
+                        endpoint = f"{params['Host']}:{params['Port']}" if "Host" in params else params["InstanceId"]
+                        destination = f"{plan['sql_types'][source_id]} {endpoint}/{params['Database']}"
+                        if "ClusterId" in params:
+                            destination += f" cluster {params['ClusterId']}"
+                        elif "RedshiftParameters" in override["DataSourceParameters"]:
+                            destination += f" workgroup {endpoint.partition('.')[0]}"
+                        destination += f" VPC {override.get('VpcConnectionProperties', {}).get('VpcConnectionArn', '(none)')}"
+                        destination += f" secret {override['Credentials']['SecretArn']}"
+                    else:
+                        destination = (f"Athena work group {binding['work_group']}"
+                                       if binding.get("type") == "athena" else binding["manifest"])
                     print(f"  {dashboard} -> {' -> '.join(binding['path'])}: {destination}")
-                    if binding.get("type") == "athena":
+                    if binding.get("type") == "athena" or source_id in plan.get("sql_types", {}):
                         dataset, source = binding["path"][-2:]
-                        for query in plan["athena_tables"][dataset].values():
+                        for query in plan.get("sql_tables", plan.get("athena_tables", {}))[dataset].values():
                             if query["data_source"] != source:
                                 continue
                             if "custom_sql_sha256" in query:
                                 print(f"    {query_label(query, short=True)}")
+                                if source_id in plan.get("sql_types", {}):
+                                    print(f"    WARNING: dataset {dataset} uses reviewed custom SQL; inspect its query targets.")
+                                    continue
                                 print(f"    WARNING: dataset {dataset} uses reviewed custom SQL; "
                                       "its databases cannot be checked against the allowlist.")
                             else:
@@ -142,7 +159,13 @@ def main(argv=None):
                 for entry in plan["restore"]["left_in_place"]:
                     print(f"  left in place: {entry}")
                 for binding in plan["override_parameters"].get("DataSources", []):
-                    print(f"  {binding['DataSourceId']}: {json.dumps(binding['DataSourceParameters'], sort_keys=True)}")
+                    detail = json.dumps(binding['DataSourceParameters'], sort_keys=True)
+                    if binding["DataSourceId"] in plan.get("sql_types", {}):
+                        detail += f" VPC {binding['VpcConnectionProperties']['VpcConnectionArn']} secret {binding['Credentials']['SecretArn']}"
+                    print(f"  {binding['DataSourceId']}: {detail}")
+                for dataset, queries in sorted(plan.get("sql_tables", {}).items()):
+                    for table, query in sorted(queries.items()):
+                        print(f"  dataset {dataset}, physical table {table} ({query['data_source']}): {query_label(query)}")
             elif not args.offline:
                 sys.stdout.flush()
                 try:

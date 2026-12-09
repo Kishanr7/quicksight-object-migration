@@ -217,6 +217,118 @@ class MigrationTests(unittest.TestCase):
             code = main([str(item) for item in arguments])
         return code, output.getvalue(), errors.getvalue()
 
+    def test_existing_plan_payloads_match_main(self):
+        # Digests of the stable fields produced by main (6537817) with these same fixtures.
+        def stable_digest():
+            plan = self.plan()
+            volatile = {"created_at", "nonce", "bundle_sha256", "plan_id"}
+            return plan_digest({k: v for k, v in plan.items() if k not in volatile})
+
+        self.assertEqual(stable_digest(), "529c63d3824f9fb5680d0c35354650a443c23e9d280f2a6aa93c280eb915174c")
+        assets = fixture_assets()
+        assets["datasource/sales"]["type"] = "ATHENA"
+        assets["dataset/base"]["physicalTableMap"] = {"t": {"relationalTable": {
+            "dataSourceArn": arn("datasource", "sales"), "schema": "analytics", "name": "orders"}}}
+        self.write_bundle(assets)
+        self.config["bindings"]["sales"] = {"type": "athena", "work_group": "prod"}
+        self.config["athena_databases"] = ["analytics"]
+        self.write_config()
+        self.assertEqual(stable_digest(), "4662e5d5da734b0f1b243749d8dfa6e117190449a371cdc32ec08a5601269b6d")
+
+    def test_sql_config_rejects_invalid_targets_and_plain_credentials(self):
+        binding = {"type": "redshift", "cluster_id": "warehouse", "host": "db.example.com",
+                   "port": 5439, "database": "reporting",
+                   "secret_arn": f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:reporting-AbCdEf"}
+        for change in ({"port": 0}, {"port": True}, {"port": 65536}, {"database": "a;b"},
+                       {"host": "https://example.com"}, {"workgroup_name": "also-set"}, {"cluster_id": "bad/one"},
+                       {"username": "user"}, {"password": "x"}, {"secret_arn": ""},
+                       {"vpc_connection_arn": arn("vpcConnection", "wrong", SOURCE)},
+                       {"host": f"prod.{TARGET}.{REGION}.redshift-serverless.amazonaws.com"}):
+            self.config["bindings"]["sales"] = {**binding, **change}
+            self.write_config()
+            with self.subTest(change=change), self.assertRaises(MigrationError):
+                config_from(self.config_path)
+        self.config["bindings"]["sales"] = binding
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "must match bundle data source type S3"):
+            self.plan()
+
+    def test_sql_private_source_requires_explicit_target_vpc(self):
+        assets = fixture_assets()
+        assets["datasource/sales"] = {"type": "POSTGRESQL", "vpcConnectionProperties": {
+            "vpcConnectionArn": arn("vpcConnection", "dev")}}
+        assets["dataset/base"]["physicalTableMap"] = {"t": {"relationalTable": {
+            "dataSourceArn": arn("datasource", "sales"), "schema": "public", "name": "orders"}}}
+        binding = {"type": "postgresql", "database": "prod", "port": 5432, "host": "db.example.com",
+                   "secret_arn": f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:db-AbCdEf"}
+        self.config["bindings"]["sales"] = binding
+        self.write_config()
+        self.write_bundle(assets)
+        with self.assertRaisesRegex(MigrationError, "explicit target VPC"):
+            self.plan()
+        binding["vpc_connection_arn"] = arn("vpcConnection", "prod", TARGET)
+        self.write_config()
+        assets["vpcConnection/dev"] = {"vpcConnectionId": "dev"}
+        self.write_bundle(assets)
+        with self.assertRaisesRegex(MigrationError, "bundled VPC"):
+            self.plan()
+
+    def test_older_sdk_cannot_silently_verify_redshift_catalog(self):
+        from quicksight_migration.sql import require_sql_readback
+        reader = Mock()
+        reader.meta.service_model.shape_for.return_value.members = {"Host", "Port", "Database", "ClusterId"}
+        for plan in ({}, {"sql_types": {"db": "MYSQL"}}):
+            require_sql_readback(reader, plan)
+        reader.meta.service_model.shape_for.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "upgrade boto3.*FederatedCatalog"):
+            require_sql_readback(reader, {"sql_types": {"db": "REDSHIFT"}})
+
+    def test_redshift_cluster_only_archive_and_authentication_drift(self):
+        from quicksight_migration.backup import backed_up_binding
+        from quicksight_migration.sql import connection_comparisons
+        source = {"type": "REDSHIFT", "secretArn": f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:old-AbCdEf",
+                  "vpcConnectionProperties": {"vpcConnectionArn": arn("vpcConnection", "private", TARGET)},
+                  "dataSourceParameters": {"redshiftParameters": {"clusterId": "warehouse", "database": "old"}}}
+        override = backed_up_binding("sales", source, Environment(TARGET, REGION))
+        params = {"ClusterId": "warehouse", "Database": "old", "Host": "warehouse.example.com", "Port": 5439}
+        live = {"Type": "REDSHIFT", "SecretArn": source["secretArn"],
+                "VpcConnectionProperties": override["VpcConnectionProperties"],
+                "DataSourceParameters": {"RedshiftParameters": params}}
+
+        def differences():
+            return {key for key, current, wanted in connection_comparisons("REDSHIFT", override, live)
+                    if current != wanted}
+
+        self.assertEqual(differences(), set())
+        for field, value, expected in (
+            ("ClusterId", "another", "ClusterId"), ("FederatedCatalog", "db@catalog", "FederatedCatalog"),
+            ("IAMParameters", {"RoleArn": "role"}, "IAMParameters"),
+            ("IdentityCenterConfiguration", {"EnableIdentityPropagation": True}, "EnableIdentityPropagation"),
+        ):
+            with self.subTest(field=field), patch.dict(params, {field: value}):
+                self.assertIn(expected, differences())
+
+    def test_sql_plan_rejects_ambiguous_or_malformed_physical_tables(self):
+        from quicksight_migration.model import sql_queries
+        target = Environment(TARGET, REGION)
+        ref = arn("datasource", "sales", TARGET)
+        for table in ([], {"relationalTable": "bad"}, {"customSql": {"dataSourceArn": ref, "sqlQuery": "select 1"},
+                      "relationalTable": {"dataSourceArn": ref, "name": "orders"}}):
+            with self.subTest(table=table), self.assertRaisesRegex(MigrationError, "dataset ds, physical table t"):
+                sql_queries({"physicalTableMap": {"t": table}}, target, {"sales"}, dataset_id="ds",
+                            relational_sources={"sales"})
+
+    def test_redshift_archive_requires_secret_and_vpc(self):
+        from quicksight_migration.backup import backed_up_binding
+        target = Environment(TARGET, REGION)
+        source = {"type": "REDSHIFT", "dataSourceParameters": {"redshiftParameters": {
+            "clusterId": "old", "host": "old.example.com", "port": 5439, "database": "sales"}}}
+        with self.assertRaisesRegex(MigrationError, "secret ARN"):
+            backed_up_binding("sales", source, target)
+        source["secretArn"] = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:sales-AbCdEf"
+        with self.assertRaisesRegex(MigrationError, "VPC connection ARN"):
+            backed_up_binding("sales", source, target)
+
     def test_export_plan_apply_verify_with_sdk_contracts(self):
         config = deepcopy(self.config)
         config["prefix"] = "prod-"
@@ -583,7 +695,9 @@ class MigrationTests(unittest.TestCase):
             ({"type": "athena", "work_group": "bad group"}, "work_group"),
             ({"type": "athena", "work_group": "qa", "manifest": "s3://qa/data"}, "unknown fields"),
             ({"type": "athena", "work_group": "qa", "role_arn": f"arn:aws:iam::{SOURCE}:role/bad"}, "target account"),
-            *[({"type": kind}, "not supported yet") for kind in ("redshift", "rds", "snowflake")],
+            ({"type": "redshift"}, "exactly one"),
+            ({"type": "rds"}, "missing fields"),
+            ({"type": "snowflake"}, "not supported yet"),
         ]:
             with self.subTest(binding=binding):
                 self.config["bindings"]["sales"] = binding
@@ -596,7 +710,7 @@ class MigrationTests(unittest.TestCase):
         assets = fixture_assets()
         assets["datasource/sales"]["type"] = "REDSHIFT"
         self.write_bundle(assets)
-        with self.assertRaisesRegex(MigrationError, "REDSHIFT.*not supported yet"):
+        with self.assertRaisesRegex(MigrationError, "must match bundle data source type REDSHIFT"):
             self.plan()
 
     def test_refresh_reconciles_conflict_and_ambiguous_create_without_retry(self):

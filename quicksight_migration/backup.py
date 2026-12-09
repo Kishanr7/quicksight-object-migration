@@ -9,9 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from zipfile import BadZipFile
 
+from .sql import SQL_ENGINES, archived_sql_override, connection_comparisons
 from .aws import export_assets, live_permissions, private_opener
 from .model import (
-    BODY_LIMIT, PERMISSION_ASSETS, Environment, ExtraRestoreGrants, MigrationError, SOURCE_PARAMETERS, approval_mode, athena_queries,
+    BODY_LIMIT, PERMISSION_ASSETS, Environment, ExtraRestoreGrants, MigrationError, SOURCE_PARAMETERS, approval_mode, sql_queries,
     bundle_digest, dataset_links, inspect_bundle_inventory, object_fields, plan_digest,
     read_json, resource_id, source_destination, planned_source_type, text,
 )
@@ -100,9 +101,11 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
     print(f"Backup {archive} sha256 {digest}", flush=True)
 
 
-def backed_up_binding(source_id, source):
+def backed_up_binding(source_id, source, target=None):
     kind = source.get("type")
     try:
+        if kind in SQL_ENGINES:
+            return archived_sql_override(source_id, source, target)
         if kind not in SOURCE_PARAMETERS:
             raise ValueError(f"unsupported type {kind!r}")
         field = SOURCE_PARAMETERS[kind]
@@ -138,7 +141,7 @@ def restore_payload(bundle, metadata, target, config):
     parents = {}
     grants = {}
     inventory = inspect_bundle_inventory(bundle, assets["dataset"], schedule_parents=parents, restore_permissions=grants)
-    bindings = [backed_up_binding(key, source) for key, source in sorted(assets["datasource"].items())]
+    bindings = [backed_up_binding(key, source, target) for key, source in sorted(assets["datasource"].items())]
     restore = {"forward_plan_id": metadata["plan_id"], "left_in_place": metadata["left_in_place"],
                "exported_assets": metadata["exported_assets"], "dashboard_versions": metadata["dashboard_versions"],
                "dashboard_datasets": {}, "dataset_links": {}}
@@ -147,9 +150,10 @@ def restore_payload(bundle, metadata, target, config):
                                                    for arn in references(dashboard, "dataSetArn")})
     tables = {}
     athena = {key for key, source in assets["datasource"].items() if source.get("type") == "ATHENA"}
+    sql_types = {k: v["type"] for k, v in assets["datasource"].items() if v.get("type") in SQL_ENGINES}
     for key, dataset in assets["dataset"].items():
         restore["dataset_links"][key] = [sorted(group) for group in dataset_links(dataset, target)]
-        queries = athena_queries(dataset, target, athena, dataset_id=key)
+        queries = sql_queries(dataset, target, athena | sql_types.keys(), dataset_id=key, relational_sources=sql_types, include_external=True)
         if queries:
             tables[key] = queries
     payload = {"schema_version": 1, "created_at": int(time.time()), "nonce": secrets.token_hex(16),
@@ -157,8 +161,15 @@ def restore_payload(bundle, metadata, target, config):
                "bundle_sha256": metadata["bundle_sha256"], "planned_assets": inventory,
                "override_parameters": {"DataSources": bindings} if bindings else {},
                "expected_bindings": {}, "restore": restore}
-    if tables:
-        payload["athena_tables"] = tables
+    if sql_types or any(q["data_source"] not in athena for refs in tables.values() for q in refs.values()):
+        payload["sql_tables"] = tables
+    if sql_types:
+        payload["sql_types"] = sql_types
+    if athena and tables:
+        legacy = {k: {table: q for table, q in refs.items() if q["data_source"] in athena} for k, refs in tables.items()}
+        legacy = {k: refs for k, refs in legacy.items() if refs}
+        if legacy:
+            payload["athena_tables"] = legacy
     if parents:
         payload["refresh_schedule_datasets"] = parents
     if bundle.stat().st_size > BODY_LIMIT:
@@ -252,6 +263,14 @@ def verify_restore(client, target, plan, refresh_inputs, *, allow_extra_grants=F
             raise MigrationError(f"restore verification failed for {label}")
         if method == "describe_data_source":
             source = response["DataSource"]
+            source_id = params["DataSourceId"]
+            if source_id in plan.get("sql_types", {}):
+                override = next(entry for entry in plan["override_parameters"]["DataSources"] if entry["DataSourceId"] == source_id)
+                comparisons = connection_comparisons(plan["sql_types"][source_id], override, source)
+                if (source.get("Status") not in {"CREATION_SUCCESSFUL", "UPDATE_SUCCESSFUL"}
+                        or any(actual != wanted for _, actual, wanted in comparisons)):
+                    raise MigrationError(f"{label}: restored SQL binding differs from backup")
+                continue
             kind = planned_source_type(binding)
             field = SOURCE_PARAMETERS[kind]
             planned = binding[field]
@@ -272,10 +291,13 @@ def verify_restore(client, target, plan, refresh_inputs, *, allow_extra_grants=F
             parents, sources = dataset_links(data, target, live=True)
             if [sorted(parents), sorted(sources)] != restore["dataset_links"][key]:
                 raise MigrationError(f"{label}: restored dataset dependencies differ")
-            tables = plan.get("athena_tables", {}).get(key, {})
-            if tables and athena_queries(data, target, {q["data_source"] for q in tables.values()},
-                                         dataset_id=key, live=True, planned_ids=tables) != tables:
-                raise MigrationError(f"{label}: restored Athena queries differ")
+            tables = plan.get("sql_tables", plan.get("athena_tables", {})).get(key, {})
+            known = {entry["DataSourceId"] for entry in plan["override_parameters"].get("DataSources", [])}
+            archived = {q["data_source"] for q in tables.values()}
+            relational = set(plan.get("sql_types", {})) | (archived - known)
+            if tables and sql_queries(data, target, archived, dataset_id=key, live=True, planned_ids=tables,
+                                      relational_sources=relational, include_external=True) != tables:
+                raise MigrationError(f"{label}: restored SQL queries differ")
             if refresh_inputs is not None:
                 refresh_inputs[key] = (data.get("ImportMode"), parents)
     verify_restore_grants(client, target, restore["permissions"], allow_extra_grants)

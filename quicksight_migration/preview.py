@@ -2,8 +2,9 @@
 
 from botocore.exceptions import ClientError
 
+from .sql import connection_comparisons, require_sql_readback
 from .aws import connect, quicksight_reader
-from .model import Environment, MigrationError, SOURCE_PARAMETERS, athena_queries, identifier, planned_source_type, query_comparisons, source_destination
+from .model import Environment, MigrationError, SOURCE_PARAMETERS, sql_queries, identifier, planned_source_type, query_comparisons, source_destination
 
 
 DESCRIBE = {
@@ -73,6 +74,7 @@ def preview_target(plan, *, require_complete=False):
     if require_complete and unknown:
         raise MigrationError("; ".join(unknown))
     client = quicksight_reader(connect(target))
+    require_sql_readback(client, plan)
     lines = []
     created = 0
     for label, method, params, planned in assets:
@@ -82,14 +84,25 @@ def preview_target(plan, *, require_complete=False):
             lines.append(f"CREATE  {label}")
             continue
         lines.append(f"REPLACE {label}")
-        tables = plan.get("athena_tables", {}).get(params.get("DataSetId"))
+        tables = plan.get("sql_tables", plan.get("athena_tables", {})).get(params.get("DataSetId"))
         if method == "describe_data_set" and tables:
-            current = athena_queries(response["DataSet"], target, {q["data_source"] for q in tables.values()},
-                                     dataset_id=params["DataSetId"], live=True, planned_ids=tables)
+            archived = {q["data_source"] for q in tables.values()}
+            known = {entry["DataSourceId"] for entry in plan["override_parameters"].get("DataSources", [])}
+            relational = set(plan.get("sql_types", {})) | (archived - known)
+            current = sql_queries(response["DataSet"], target, archived, dataset_id=params["DataSetId"],
+                                  live=True, planned_ids=tables, relational_sources=relational,
+                                  include_external="sql_tables" in plan)
             for _, comparison in query_comparisons(current, tables):
                 lines.append(f"  query (current -> planned): {comparison}")
         if planned is not None:
             source_type = response["DataSource"]["Type"]
+            source_id = params["DataSourceId"]
+            if source_id in plan.get("sql_types", {}):
+                override = next(item for item in plan["override_parameters"]["DataSources"]
+                                if item["DataSourceId"] == source_id)
+                for field, current, expected in connection_comparisons(plan["sql_types"][source_id], override, response["DataSource"]):
+                    lines.append(f"  {field}: {current} -> {expected}")
+                continue
             kind = planned_source_type(planned)
             mismatch = " (type mismatch)" if source_type != kind else ""
             lines.append(f"  type: {source_type} -> {kind}{mismatch}")

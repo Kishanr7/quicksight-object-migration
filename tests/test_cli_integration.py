@@ -195,9 +195,13 @@ class Handler(BaseHTTPRequestHandler):
             if body not in (self.server.bundle, self.server.backup_bundle) or payload["FailureAction"] != "ROLLBACK":
                 return self.error("InvalidParameterValueException", 400)
             job = payload.copy()
-            if any("AthenaParameters" in item["DataSourceParameters"] for item in payload["OverrideParameters"].get("DataSources", [])):
+            if body == self.server.backup_bundle or any("S3Parameters" not in item["DataSourceParameters"]
+                                                      for item in payload["OverrideParameters"].get("DataSources", [])):
                 with ZipFile(io.BytesIO(body)) as archive:
-                    job["testPhysicalTables"] = json.loads(archive.read("dataset/base.json"))["physicalTableMap"]
+                    if "dataset/base.json" in archive.namelist():
+                        job["testPhysicalTables"] = json.loads(archive.read("dataset/base.json"))["physicalTableMap"]
+                    job["sourceTypes"] = {name[11:-5]: json.loads(archive.read(name))["type"]
+                                          for name in archive.namelist() if name.startswith("datasource/")}
             self.server.imports[payload["AssetBundleImportJobId"]] = job
             if self.server.lost_start_response:
                 return self.error("InternalFailureException", 500)
@@ -356,9 +360,9 @@ class Handler(BaseHTTPRequestHandler):
             elif self.server.drift != "missing-path":
                 physical = {}
                 for source_id, params in connections.items():
-                    if "AthenaParameters" not in params:
+                    if "S3Parameters" in params:
                         physical[source_id] = {"S3Source": {"DataSourceArn": arn("datasource", source_id, TARGET)}}
-                if any("AthenaParameters" in params for params in connections.values()):
+                if "testPhysicalTables" in job:
                     for table_id, entry in job["testPhysicalTables"].items():
                         for kind in ("relationalTable", "customSql"):
                             if kind not in entry:
@@ -392,6 +396,26 @@ class Handler(BaseHTTPRequestHandler):
                     "Status": "CREATION_SUCCESSFUL",
                     "DataSourceParameters": {"AthenaParameters": athena},
                 }})
+            if "S3Parameters" not in connections[asset_id]:
+                entry = next(e for e in latest["DataSources"] if e["DataSourceId"] == asset_id)
+                result = {"Arn": arn("datasource", asset_id, TARGET), "Status": "UPDATE_SUCCESSFUL",
+                          "Type": job["sourceTypes"][asset_id.removeprefix(prefix)],
+                          "DataSourceParameters": json.loads(json.dumps(connections[asset_id])),
+                          "SecretArn": entry["Credentials"]["SecretArn"]}
+                if "VpcConnectionProperties" in entry:
+                    result["VpcConnectionProperties"] = entry["VpcConnectionProperties"]
+                params = next(iter(result["DataSourceParameters"].values()))
+                if self.server.drift in ("Host", "Database") and self.server.drift in params:
+                    params[self.server.drift] = "wrong"
+                if self.server.drift == "FederatedCatalog" and "RedshiftParameters" in connections[asset_id]:
+                    params["FederatedCatalog"] = "other@warehouse"
+                if self.server.drift in ("ClusterId", "InstanceId", "Port") and self.server.drift in params:
+                    params[self.server.drift] = 1 if self.server.drift == "Port" else "other"
+                if self.server.drift == "SecretArn":
+                    result["SecretArn"] += "-other"
+                if self.server.drift == "VpcConnectionArn":
+                    result.pop("VpcConnectionProperties", None)
+                return self.respond({"DataSource": result})
             params = connections[asset_id]["S3Parameters"]
             location = params["ManifestFileLocation"].copy()
             if self.server.drift == "restore-manifest":
@@ -699,6 +723,121 @@ class WireTests(unittest.TestCase):
         self.assertIn("Verified 1 S3 manifest binding", result.stdout)
         self.assertEqual(len(self.server.calls("import")), 1)
         self.assertFalse(self.server.calls("kms-verify"))
+
+    def test_mixed_sql_engines_plan_apply_diff_and_verify(self):
+        self.settings["prefix"] = "prod-"
+        assets = fixture_assets()
+        secret = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:analytics-AbCdEf"
+        vpc = arn("vpcConnection", "prod", TARGET)
+        host = "db.internal.example"
+        endpoint = {"host": host, "port": 5432}
+        variants = [
+            ("warehouse", "REDSHIFT", "redshift", dict(endpoint, cluster_id="warehouse")),
+            ("serverless", "REDSHIFT", "redshift", {"port": 5439, "workgroup_name": "prod",
+              "host": f"prod.{TARGET}.{REGION}.redshift-serverless.amazonaws.com"}),
+            ("instance", "MYSQL", "rds", {"instance_id": "analytics"}),
+            ("aurorapg", "AURORA_POSTGRESQL", "aurora_postgresql", endpoint),
+            ("postgres", "POSTGRESQL", "postgresql", endpoint),
+            ("mysql", "MYSQL", "mysql", dict(endpoint, port=3306)),
+            ("auroramysql", "AURORA", "aurora_mysql", dict(endpoint, port=3306)),
+        ]
+        physical = assets["dataset/base"]["physicalTableMap"]
+        for key, engine, kind, fields in variants:
+            assets["datasource/" + key] = {"type": engine, "dataSourceId": key}
+            self.settings["bindings"][key] = {"type": kind, "database": "reporting", "secret_arn": secret,
+                                              "vpc_connection_arn": vpc, **fields}
+            physical[key] = {"relationalTable": {"dataSourceArn": arn("datasource", key), "schema": "public", "name": "orders"}}
+        physical["custom"] = {"customSql": {"dataSourceArn": arn("datasource", "warehouse"), "sqlQuery": "select 1"}}
+        assets["datasource/lake"] = {"type": "ATHENA"}
+        physical["lake"] = {"relationalTable": {"dataSourceArn": arn("datasource", "lake"), "schema": "lake", "name": "orders"}}
+        self.settings["bindings"]["lake"] = {"type": "athena", "work_group": "prod"}
+        self.settings["athena_databases"] = ["lake"]
+        self.prepare(assets=assets)
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle(fail="requires sql_custom_sql")
+        self.settings["sql_custom_sql"] = "reviewed"
+        self.prepare(assets=assets)
+        self.bundle.write_bytes(self.server.bundle)
+        output = self.plan_bundle().stdout
+        for part in (host + ":5432/reporting", "cluster warehouse", "workgroup prod", vpc, secret,
+                     "public.orders", "uses reviewed custom SQL", "AwsDataCatalog.lake.orders"):
+            self.assertIn(part, output)
+        reviewed = json.loads(self.plan.read_text())
+        self.assertEqual(reviewed["sql_types"]["prod-warehouse"], "REDSHIFT")
+        self.assertEqual(reviewed["sql_tables"]["prod-base"]["warehouse"]["data_source"], "prod-warehouse")
+        del reviewed["sql_tables"]["prod-base"]["lake"]
+        reviewed.pop("plan_id")
+        reviewed["plan_id"] = plan_digest(reviewed)
+        inconsistent = self.root / "inconsistent.json"
+        inconsistent.write_text(json.dumps(reviewed))
+        self.server.operations.clear()
+        self.run_cli("verify", "--plan", inconsistent, fail="inconsistent Athena and SQL query records")
+        self.assertFalse(self.server.operations)
+        self.sign()
+        self.apply()
+        self.run_cli("verify", "--plan", self.plan)
+        output = self.run_cli("diff", "--plan", self.plan).stdout
+        for part in ("InstanceId: analytics -> analytics", "WorkgroupName: prod -> prod", f"SecretArn: {secret} -> {secret}"):
+            self.assertIn(part, output)
+        for field in ("Host", "Port", "Database", "ClusterId", "InstanceId", "FederatedCatalog", "SecretArn", "VpcConnectionArn", "sql"):
+            self.server.drift = field
+            self.run_cli("verify", "--plan", self.plan, fail="query differs" if field == "sql" else field)
+
+    def test_dataset_only_restore_pins_external_tables_and_custom_sql(self):
+        self.prepare()
+        self.generate_plan()
+        dataset = {"dataSetId": "base", "physicalTableMap": {
+            "orders": {"relationalTable": {"dataSourceArn": arn("datasource", "external", TARGET),
+                                           "schema": "prior", "name": "orders"}},
+            "totals": {"customSql": {"dataSourceArn": arn("datasource", "external", TARGET),
+                                     "sqlQuery": "select sum(amount) from prior.orders"}}}}
+        self.server.preexisting["data-sets", "base"] = {"DataSet": {"Arn": arn("dataset", "base", TARGET)}}
+        buf = io.BytesIO()
+        with ZipFile(buf, "w") as archive:
+            archive.writestr("dataset/base.json", json.dumps(dataset))
+        self.server.backup_bundle = buf.getvalue()
+        directory = self.root / "snapshots"
+        self.apply("--backup", directory)
+        self.bundle, = directory.glob("*.qs")
+        self.plan, self.approval = self.root / "rollback.plan", self.root / "rollback.approval"
+        result = self.run_cli("restore-plan", "--backup", self.bundle, "--config", self.config, "--output", self.plan)
+        self.assertIn("prior.orders", result.stdout)
+        self.assertIn("custom SQL", result.stdout)
+        self.sign()
+        self.apply()
+        for drift in ("sql", "schema", "table"):
+            self.server.drift = drift
+            self.run_cli("verify", "--plan", self.plan, fail="restored SQL queries differ")
+            preview = self.run_cli("diff", "--plan", self.plan).stdout
+            self.assertIn(" -> ", preview)
+            self.assertIn("prior.orders", preview)
+
+    def test_redshift_backup_and_restore_uses_archived_connection(self):
+        self.prepare()
+        self.generate_plan()
+        directory = self.root / "snapshots"
+        secret = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:previous-AbCdEf"
+        source = {"type": "REDSHIFT", "dataSourceId": "sales", "secretArn": secret,
+                  "vpcConnectionProperties": {"vpcConnectionArn": arn("vpcConnection", "original", TARGET)},
+                  "dataSourceParameters": {"redshiftParameters": {"clusterId": "original", "host": "old.example.com",
+                                                                   "port": 5439, "database": "old"}}}
+        self.server.preexisting["data-sources", "sales"] = {"DataSource": {"Arn": arn("datasource", "sales", TARGET)}}
+        buffer = io.BytesIO()
+        with ZipFile(buffer, "w") as archive:
+            archive.writestr("datasource/sales.json", json.dumps(source))
+        self.server.backup_bundle = buffer.getvalue()
+        self.apply("--backup", directory)
+        self.bundle, = directory.glob("*.qs")
+        self.plan, self.approval = self.root / "rollback.json", self.root / "rollback.approval"
+        summary = self.run_cli("restore-plan", "--backup", self.bundle, "--config", self.config, "--output", self.plan)
+        self.assertIn(secret, summary.stdout)
+        self.assertIn(arn("vpcConnection", "original", TARGET), summary.stdout)
+        self.sign()
+        self.apply()
+        self.run_cli("verify", "--plan", self.plan)
+        entry, = self.server.calls("import")[-1]["OverrideParameters"]["DataSources"]
+        self.assertEqual(entry["Credentials"]["SecretArn"], secret)
+        self.assertEqual(entry["DataSourceParameters"]["RedshiftParameters"]["ClusterId"], "original")
 
     def test_mixed_athena_and_s3_promotion_and_drift(self):
         assets = fixture_assets()

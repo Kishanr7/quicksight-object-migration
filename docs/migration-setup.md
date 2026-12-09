@@ -62,7 +62,7 @@ Use the same CLI version to plan and apply. Regenerate plans with unknown fields
 
 Start with [the cross-account config](../examples/migration.json). Set the
 source and target account IDs, regions, and profile names. Map each source data
-source ID to its target S3 manifest URI or Athena workgroup and, when applicable, a destination
+source ID to its target S3 manifest URI, Athena workgroup or SQL connection and, when applicable, a destination
 `role_arn`. Use the destination account's QuickSight principal ARNs in
 `override_permissions`. Users and groups belong to the account's QuickSight
 identity region. When the target region is a different region, add
@@ -132,6 +132,119 @@ its hash. The plan records physical table IDs, data sources, relational names or
 full SHA-256 hashes of the exact UTF-8 query text. Diff compares current and
 planned queries. Apply and verify fail on drift, including whitespace changes to
 SQL. The reviewed bundle is imported byte-for-byte.
+
+## Redshift, RDS and Aurora bindings
+
+Each example is one value in the configuration's `bindings` object, keyed by the exported QuickSight data source ID. Replace the sample secret, endpoint and database with target values. All SQL bindings require a Secrets Manager ARN in the target account and region. For private connectivity add `"vpc_connection_arn": "arn:aws:quicksight:us-east-1:444455556666:vpcConnection/reporting"`. A source using a VPC connection requires an explicit target connection.
+
+### Provisioned Redshift
+
+Supply the existing cluster ID and endpoint. Verification checks both against the deployed Redshift parameters.
+
+```json
+{
+  "type": "redshift",
+  "cluster_id": "analytics",
+  "host": "analytics.example.com",
+  "port": 5439,
+  "database": "reporting",
+  "secret_arn": "arn:aws:secretsmanager:us-east-1:444455556666:secret:reporting-AbCdEf"
+}
+```
+
+### Redshift Serverless
+
+Supply the workgroup name and its standard endpoint in the target account and region. QuickSight stores the host and port. The tool verifies the workgroup through the endpoint. Custom domains and IAM-only express endpoints are outside this binding format.
+
+```json
+{
+  "type": "redshift",
+  "workgroup_name": "analytics",
+  "host": "analytics.444455556666.us-east-1.redshift-serverless.amazonaws.com",
+  "port": 5439,
+  "database": "reporting",
+  "secret_arn": "arn:aws:secretsmanager:us-east-1:444455556666:secret:reporting-AbCdEf"
+}
+```
+
+### RDS instance
+
+Use the RDS instance ID for an exported PostgreSQL or MySQL data source. The plan preserves its exported engine and uses RdsParameters for the target instance and database.
+
+```json
+{
+  "type": "rds",
+  "instance_id": "reporting-prod",
+  "database": "reporting",
+  "secret_arn": "arn:aws:secretsmanager:us-east-1:444455556666:secret:reporting-AbCdEf"
+}
+```
+
+### Aurora PostgreSQL
+
+Use the target cluster endpoint for AURORA_POSTGRESQL.
+
+```json
+{
+  "type": "aurora_postgresql",
+  "host": "orders.cluster-example.us-east-1.rds.amazonaws.com",
+  "port": 5432,
+  "database": "reporting",
+  "secret_arn": "arn:aws:secretsmanager:us-east-1:444455556666:secret:reporting-AbCdEf"
+}
+```
+
+### PostgreSQL
+
+Use the endpoint for a POSTGRESQL data source.
+
+```json
+{
+  "type": "postgresql",
+  "host": "postgres.example.com",
+  "port": 5432,
+  "database": "reporting",
+  "secret_arn": "arn:aws:secretsmanager:us-east-1:444455556666:secret:reporting-AbCdEf"
+}
+```
+
+### MySQL
+
+Use the endpoint for a MYSQL data source.
+
+```json
+{
+  "type": "mysql",
+  "host": "mysql.example.com",
+  "port": 3306,
+  "database": "reporting",
+  "secret_arn": "arn:aws:secretsmanager:us-east-1:444455556666:secret:reporting-AbCdEf"
+}
+```
+
+### Aurora MySQL
+
+The config spelling aurora_mysql maps to QuickSight type AURORA and AuroraParameters.
+
+```json
+{
+  "type": "aurora_mysql",
+  "host": "orders.cluster-example.us-east-1.rds.amazonaws.com",
+  "port": 3306,
+  "database": "reporting",
+  "secret_arn": "arn:aws:secretsmanager:us-east-1:444455556666:secret:reporting-AbCdEf"
+}
+```
+
+### SQL review, permissions and rollback
+
+A dataset-only restore records its table references and custom SQL hashes even when the referenced data source is outside the snapshot. Review these under `restore-plan`. Regenerate and reapprove an older partial restore plan if its reviewed fields differ from the backup. A provisioned Redshift backup can identify the connection by cluster ID and database alone. In that case AWS may supply the live host and port. The forward binding still requires both. Diff and verification report unexpected Redshift federated catalogs, IAM authentication and enabled identity propagation on a secret-backed binding. Older boto3 service models omit the catalog field from AWS responses. Redshift apply, diff and verify require a model that exposes it, and apply checks this before starting an import.
+
+Plan records the physical table IDs, source IDs and available catalog, schema and table names. Custom SQL requires the top-level setting `"sql_custom_sql": "reviewed"`. Review the exact statement in the bundle, including fully qualified references. Plan pins its SHA-256 and verification compares the deployed query. Athena retains its separate database and custom SQL policies.
+
+Use the existing import, readback and optional backup permissions. The target runner needs the relevant QuickSight import-job, create/update and describe actions for the assets. Grant `quicksight:PassDataSource` to use the data source in a dataset. Scope `quicksight:DescribeVPCConnection` to the existing target connection and allow use of that connection when creating/updating the data source. The import caller needs `secretsmanager:DescribeSecret` and `secretsmanager:GetSecretValue` on the designated secret. Authorize QuickSight to use the secret, including `kms:Decrypt` on its customer-managed key where applicable. The CLI only passes and compares ARNs. [AWS asset bundle permissions](https://docs.aws.amazon.com/quicksight/latest/developerguide/assetbundle-permissions.html) · [Import credentials](https://docs.aws.amazon.com/quicksight/latest/developerguide/assetbundle-import.html) · [QuickSight secret access](https://docs.aws.amazon.com/quicksuite/latest/userguide/secrets-manager-integration.html)
+
+Provision the clusters or workgroups, databases, secrets, QuickSight VPC connections, routes and security groups before promotion. SQL forward plans reject bundled VPC connection definitions because importing them could provision networking. If an export includes one, request an export of the required dashboard, datasets and sources with dependency expansion disabled. Backup and restore require both an archived secret ARN and VPC connection ARN for these SQL sources. A public SQL source can be promoted but cannot be backed up for restore when its VPC ARN is absent. Confirm these fields with a real export and DescribeDataSource before production use.
 
 ## Preview destination changes
 
@@ -214,7 +327,7 @@ Set `QS_MIGRATE_REQUIRE_BACKUP=1` on production runners. The target role needs `
 
 1. Add `--backup snapshots` to the approved forward apply. The tool describes the planned assets, exports the existing ones with permissions and without dependencies, then prints the backup path and SHA-256 before starting the import. An empty target needs no export. A failed export, an unsupported restore binding or a mismatched backup stops the new import. Resuming an existing import job skips snapshot creation.
 2. Store `<plan_id>.backup.qs` with `<plan_id>.backup.json` in a private directory. The JSON identifies the target, export time, SHA-256, replaced ARNs, observed dashboard versions, and assets that the import would create. Each snapshot can cover up to 100 replaced assets. For a backup over 20 MiB, the forward plan must specify a target staging bucket.
-3. For rollback, substitute the saved filename for `BACKUP.backup.qs` below (keep the original `.backup.qs` suffix). Use the config for the original target. Restore checks the target and bundle digest, retains the exported resource IDs, and derives all S3 and Athena bindings from the backup. From the config it reads only the source and target environments and approval mode. Review the plan, including its list of assets left in place.
+3. For rollback, substitute the saved filename for `BACKUP.backup.qs` below (keep the original `.backup.qs` suffix). Use the config for the original target. Restore checks the target and bundle digest, retains the exported resource IDs, and derives all supported data source bindings from the backup. From the config it reads only the source and target environments and approval mode. Review the plan, including its list of assets left in place.
 4. Run the usual signing, apply and verification commands. Capture a separate backup of the current state when applying the restore.
 
 ```sh
@@ -227,7 +340,7 @@ qs-migrate verify --plan restore.json
 
 For an explicitly unsigned sandbox restore, supply the reviewed **restore** plan ID to `apply --unsigned-plan-id` in place of the signing arguments. All runner approval controls apply. A restore leaves forward-created assets in place, cannot undo earlier SPICE refreshes and cannot recover credentials changed outside QuickSight. Compare the restored dashboard with the recorded pre-import version in the sandbox.
 
-Allow time for the backup export in the approval window. If the approval expires, sign again and rerun apply. If the import never started, the rerun reuses a matching backup after checking its digest, restore metadata and which target assets exist. It does not compare live definitions. A partial or mismatched backup is refused and never overwritten. With `--backup`, a target data source the tool cannot restore (such as Redshift) blocks the forward import. Production runners with `QS_MIGRATE_REQUIRE_BACKUP=1` need the unsupported binding resolved before deployment.
+Allow time for the backup export in the approval window. If the approval expires, sign again and rerun apply. If the import never started, the rerun reuses a matching backup after checking its digest, restore metadata and which target assets exist. It does not compare live definitions. A partial or mismatched backup is refused and never overwritten. With `--backup`, a target data source the tool cannot restore (such as Oracle) blocks the forward import. Production runners with `QS_MIGRATE_REQUIRE_BACKUP=1` need the unsupported binding resolved before deployment.
 
 Restore applies the embedded grants. Review the principals, actions and dashboard link sharing under **Grants restored from backup**. Give the verifier the corresponding `quicksight:Describe*Permissions` actions on the restored assets. Missing and extra grants fail verification by default. Whether AWS adds imported grants to existing permissions is pending a sandbox check. If it does, and you have confirmed the extras were granted by the forward import, optionally append `--allow-extra-grants` to the restore apply command. Apply and standalone verify then warn about extras and still fail on missing grants. Both commands reject the flag for forward plans.
 
