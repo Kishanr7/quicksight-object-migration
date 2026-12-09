@@ -49,6 +49,10 @@ class DoctorTests(unittest.TestCase):
             for action in actions:
                 self.assertIn(("quicksight:" + action, arn("analysis", target_id, TARGET)), pairs)
 
+        config["override_permissions"]["Analyses"] *= 2
+        with self.assertRaisesRegex(doctor.MigrationError, "exactly one rule"):
+            doctor.requirements("verify", config, None, ENV, "aws", None)
+
     def test_partial_analysis_restore_checks_external_dependencies(self):
         topic = arn("topic", "external", TARGET)
         theme = arn("theme", "brand", TARGET)

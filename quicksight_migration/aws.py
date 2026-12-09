@@ -20,7 +20,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from .sql import connection_comparisons, require_sql_readback
 from .refresh import refresh_datasets
-from .preflight import load_bundle, references
+from .preflight import load_bundle, promotion_roots, references
 
 from .approval import (
     MAX_APPROVAL_AGE, approval_claims, check_approval_window, key_region, sign_approval,
@@ -240,16 +240,32 @@ def check_plan_bundle(bundle, plan, now):
         for dataset_id in binding["path"][:-1]
     }, local_prefix=prefix if same_environment else "")
     check_analysis_inventory(plan, inventory)
+    if "planned_assets" in plan and sorted(plan["planned_assets"]) != inventory:
+        raise MigrationError("reviewed asset inventory differs from the bundle; regenerate the plan")
 
     if plan.get("analysis_ids"):
         assets = load_bundle(bundle)
         source = Environment.parse(plan["source"], "source")
-        for asset_id, analysis in assets["analysis"].items():
-            roots = [resource_id(arn, "dataset", source) for arn in references(analysis, "dataSetArn")]
-            paths = walk_paths(roots, lambda dataset: dataset_links(assets["dataset"][dataset], source))
-            expected = plan["expected_bindings"]["analysis/" + prefix + asset_id]
-            if {tuple(prefix + node for node in path) for path in paths} != {tuple(b["path"]) for b in expected}:
-                raise MigrationError(f"analysis {asset_id}: reviewed dataset paths differ from the bundle")
+        reviewed = plan["expected_bindings"]
+        found = set()
+        links = {}
+
+        def archived_links(dataset_id):
+            if dataset_id not in links:
+                links[dataset_id] = dataset_links(assets["dataset"][dataset_id], source)
+            return links[dataset_id]
+
+        for kind, asset_id, asset in promotion_roots(assets):
+            key = ("analysis/" if kind == "analysis" else "") + prefix + asset_id
+            found.add(key)
+            roots = [resource_id(arn, "dataset", source) for arn in references(asset, "dataSetArn")]
+            paths = walk_paths(roots, archived_links)
+            archived = {tuple(prefix + node for node in path) for path in paths}
+            bindings = reviewed.get(key, [])
+            if not bindings or len(bindings) != len(archived) or archived != {tuple(b["path"]) for b in bindings}:
+                raise MigrationError(f"{kind} {asset_id}: reviewed dataset paths differ from the bundle")
+        if found != reviewed.keys():
+            raise MigrationError("reviewed dashboard or analysis is missing from the bundle")
 
 
 def sign_plan(bundle, plan, key_arn, profile, validity):

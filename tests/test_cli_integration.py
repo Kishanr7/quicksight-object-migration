@@ -76,6 +76,7 @@ class Sandbox(ThreadingHTTPServer):
         self.backup_bundle = b""
         self.preexisting = {}
         self.backup_failure = False
+        self.publish_during_backup = False
         self.exports = {}
         self.imports = {}
         self.ingestions = {}
@@ -93,6 +94,7 @@ class Sandbox(ThreadingHTTPServer):
         self.download_redirect = None
         self.source_account = SOURCE
         self.permission_drift = False
+        self.preexisting_dashboard_grants = {}
         self.restored_dashboard_grants = {}
         self.analysis_grants = []
         self.throttled_reads = 0
@@ -200,6 +202,8 @@ class Handler(BaseHTTPRequestHandler):
         payload = json.loads(self.read_body())
         if path == f"/accounts/{TARGET}/asset-bundle-export-jobs/export" and self.role_key() == TARGET_KEY:
             self.server.operations.append(("backup-export", payload))
+            if self.server.publish_during_backup:
+                self.server.preexisting["dashboards", "operations"]["Dashboard"]["Version"]["VersionNumber"] += 1
             if self.server.backup_failure:
                 return self.error("AccessDeniedException", 403)
             self.server.exports[payload["AssetBundleExportJobId"]] = payload
@@ -302,7 +306,8 @@ class Handler(BaseHTTPRequestHandler):
         if resource == "analyses" and self.server.drift == "analysis-grants":
             result["Permissions"] = []
         if resource == "dashboards":
-            result.update(self.server.restored_dashboard_grants)
+            result.update(self.server.restored_dashboard_grants if self.server.imports
+                          else self.server.preexisting_dashboard_grants)
         if self.server.permission_drift and resource == "dashboards":
             result["Permissions"].append({
                 "Principal": arn("group", "default/unreviewed", TARGET), "Actions": ["quicksight:QueryDashboard"],
@@ -592,6 +597,13 @@ class WireTests(unittest.TestCase):
         self.generate_plan()
         assets = fixture_assets(TARGET)
         assets["dashboard/operations"].update(dashboard or {})
+        if dashboard:
+            def grants(scope):
+                return [{"Principal": g["principal"], "Actions": g["actions"]} for g in scope["permissions"]]
+            self.server.preexisting_dashboard_grants = {
+                "Permissions": grants(dashboard),
+                "LinkSharingConfiguration": {"Permissions": grants(dashboard["linkSharingConfiguration"])},
+            }
         self.server.preexisting = {
             ("dashboards", "operations"): {"Dashboard": {"Arn": arn("dashboard", "operations", TARGET),
                                                         "Version": {"VersionNumber": 7}}},
@@ -732,6 +744,22 @@ class WireTests(unittest.TestCase):
         self.assertEqual(params["DataSources"][0]["DataSourceParameters"]["S3Parameters"]
                          ["ManifestFileLocation"]["Bucket"], DEV)
 
+    def test_backup_rejects_unexported_dashboard_link_grants(self):
+        directory = self.prepare_partial_backup()
+        self.server.preexisting_dashboard_grants["LinkSharingConfiguration"] = {"Permissions": [{
+            "Principal": arn("group", "default/users", TARGET), "Actions": ["quicksight:QueryDashboard"],
+        }]}
+        self.apply("--backup", directory, fail="link_sharing: extra grant not in backup")
+        self.assertFalse(self.server.calls("import"))
+        self.assertFalse(list(directory.glob("*.backup.*")))
+
+    def test_dashboard_published_during_backup_blocks_import(self):
+        directory = self.prepare_partial_backup()
+        self.server.publish_during_backup = True
+        self.apply("--backup", directory, fail="published version changed during backup")
+        self.assertFalse(self.server.calls("import"))
+        self.assertFalse(list(directory.glob("*.backup.*")))
+
     def test_required_backup_is_reused_after_refused_import(self):
         directory = self.prepare_partial_backup()
         self.env["QS_MIGRATE_REQUIRE_BACKUP"] = "1"
@@ -747,6 +775,15 @@ class WireTests(unittest.TestCase):
         self.server.preexisting["data-sets", "base"] = {"DataSet": {"Arn": arn("dataset", "base", TARGET)}}
         self.apply("--backup", directory, fail="target changed since the backup")
         del self.server.preexisting["data-sets", "base"]
+        version = self.server.preexisting["dashboards", "operations"]["Dashboard"]["Version"]
+        version["VersionNumber"] = 8
+        self.apply("--backup", directory, fail="target changed since the backup")
+        version["VersionNumber"] = 7
+        self.server.preexisting_dashboard_grants["Permissions"] = [{
+            "Principal": arn("group", "default/users", TARGET), "Actions": ["quicksight:QueryDashboard"],
+        }]
+        self.apply("--backup", directory, fail="permissions: extra grant not in backup")
+        self.server.preexisting_dashboard_grants.clear()
         self.assertEqual(len(self.server.calls("import")), 1)
         result = self.apply("--backup", directory)
         self.assertIn("Reusing backup", result.stdout)
@@ -1729,6 +1766,7 @@ class WireTests(unittest.TestCase):
         plan = json.loads(self.plan.read_text(encoding="utf-8"))
         plan.pop("plan_id")
         plan["bundle_sha256"] = bundle_sha256
+        plan["planned_assets"].append("theme/unreviewed.json")
         plan_id = plan_digest(plan)
         self.plan.write_text(json.dumps({**plan, "plan_id": plan_id}), encoding="utf-8")
         package = json.loads(self.approval.read_text(encoding="utf-8"))

@@ -91,6 +91,34 @@ class BackupBindingTests(unittest.TestCase):
         source["credentials"] = {"secretArn": secret}
         self.assertEqual(backed_up_binding("sales", source)["Credentials"], {"SecretArn": secret})
 
+    def test_restore_checks_the_archived_s3_secret_arn(self):
+        from quicksight_migration.backup import backed_up_binding, verify_restore
+        target = Environment(TARGET, REGION)
+        client = aws_client("quicksight")
+        label = "datasource/sales"
+        source = fixture_assets(TARGET)[label]
+        secret = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:old"
+        source["credentials"] = {"secretArn": secret}
+        binding = backed_up_binding("sales", source)
+        asset = arn("datasource", "sales", TARGET)
+        plan = {"planned_assets": [label + ".json"], "override_parameters": {"DataSources": [binding]},
+                "restore": {"exported_assets": {label: asset},
+                            "permissions": {label: {"permissions": [], "link_sharing": []}}}}
+        request = {"AwsAccountId": TARGET, "DataSourceId": "sales"}
+        for actual in (None, secret + "-other", secret):
+            with self.subTest(actual=actual), Stubber(client) as stub:
+                data = {"Arn": asset, "Type": "S3", "Status": "UPDATE_SUCCESSFUL",
+                        "DataSourceParameters": binding["DataSourceParameters"]}
+                if actual:
+                    data["SecretArn"] = actual
+                stub.add_response("describe_data_source", {"DataSource": data}, request)
+                if actual == secret:
+                    stub.add_response("describe_data_source_permissions", {"DataSourceArn": asset}, request)
+                    self.assertEqual(verify_restore(client, target, plan, None), 1)
+                else:
+                    with self.assertRaisesRegex(MigrationError, "restored secret ARN differs from backup"):
+                        verify_restore(client, target, plan, None)
+
     def test_athena_restore_verifies_planned_workgroup_and_role(self):
         from quicksight_migration.backup import verify_restore
         client = aws_client("quicksight")
@@ -279,6 +307,50 @@ class MigrationTests(unittest.TestCase):
         self.write_config()
         with self.assertRaisesRegex(MigrationError, "cannot be granted on an analysis"):
             self.plan()
+
+    def test_analysis_override_rule_count_matches_aws(self):
+        assets = fixture_assets()
+        for key in ("authors", "finance"):
+            assets["analysis/" + key] = {"definition": assets["dashboard/operations"]["definition"]}
+        self.write_bundle(assets)
+        grants = {"Principals": [arn("group", "default/authors", TARGET)], "Actions": ["quicksight:UpdateAnalysis"]}
+        self.config.update(analysis_ids=["authors", "finance"], override_permissions={"Analyses": [
+            {"AnalysisIds": [key], "Permissions": grants} for key in ("authors", "finance")]})
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "Analyses must contain exactly one rule"):
+            self.plan()
+        self.config["override_permissions"]["Analyses"] = [{"AnalysisIds": ["authors", "finance"], "Permissions": grants}]
+        self.write_config()
+        rules = permission_rules(self.plan(), Environment(TARGET, REGION))
+        self.assertEqual(set(rules), {("Analyses", "authors"), ("Analyses", "finance")})
+
+    def test_backup_inventory_cannot_omit_a_bundled_asset(self):
+        plan = self.plan()
+        plan["planned_assets"].remove("dashboard/operations.json")
+        with self.assertRaisesRegex(MigrationError, "reviewed asset inventory differs"):
+            check_plan_bundle(self.bundle, plan, plan["created_at"])
+        # Plans predating the inventory field still work without backup.
+        del plan["planned_assets"]
+        check_plan_bundle(self.bundle, plan, plan["created_at"])
+
+    def test_shared_dataset_does_not_hide_an_omitted_or_changed_dashboard(self):
+        assets = fixture_assets()
+        assets["analysis/authors"] = {"definition": assets["dashboard/operations"]["definition"]}
+        self.write_bundle(assets)
+        self.config.update(analysis_ids=["authors"], prefix="qa-")
+        self.write_config()
+        for change in ("omit", "shorten", "duplicate"):
+            with self.subTest(change=change):
+                plan = self.plan()
+                dashboard = plan["expected_bindings"]["qa-operations"]
+                if change == "omit":
+                    del plan["expected_bindings"]["qa-operations"]
+                elif change == "shorten":
+                    dashboard[0]["path"].pop(0)
+                else:
+                    dashboard.append(deepcopy(dashboard[0]))
+                with self.assertRaisesRegex(MigrationError, "dashboard operations: reviewed dataset paths differ"):
+                    check_plan_bundle(self.bundle, plan, plan["created_at"])
 
     def test_verify_unhealthy_analysis_status(self):
         target = Environment(TARGET, REGION)
