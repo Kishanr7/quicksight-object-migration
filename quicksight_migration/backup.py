@@ -73,10 +73,11 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
         found[label] = asset_arn(response, label, target)
         if method == "describe_analysis":
             analyses[label] = response["Analysis"]
-        if previous is None and method == "describe_dashboard":
+        if method == "describe_dashboard":
             versions[label] = response["Dashboard"]["Version"]["VersionNumber"]
     if previous is not None:
-        if found != previous["exported_assets"] or sorted(created) != sorted(previous["left_in_place"]):
+        if (found != previous["exported_assets"] or sorted(created) != sorted(previous["left_in_place"])
+                or versions != previous["dashboard_versions"]):
             raise MigrationError("target changed since the backup; use another --backup directory")
         check_analysis_snapshot(reader, target, analyses, previous, reviewed)
         print(f"Reusing backup {archive} sha256 {previous['bundle_sha256']} (taken {taken})", flush=True)
@@ -97,6 +98,11 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
             metadata["staging_bucket"] = plan["staging_bucket"]
         # Check that this artifact can produce a restore plan before starting the forward import.
         reviewed = restore_payload(candidate, metadata, target, {"target": plan["target"]})
+        for label, version in versions.items():
+            dashboard_id = label.split("/", 1)[1]
+            latest = reader.describe_dashboard(AwsAccountId=target.account_id, DashboardId=dashboard_id)
+            if asset_arn(latest, label, target) != found[label] or latest["Dashboard"]["Version"]["VersionNumber"] != version:
+                raise MigrationError(f"{label}: published version changed during backup; retry with a fresh backup")
         if analyses:
             metadata["analysis_updated_at"] = {}
             for label, asset in list(analyses.items()):

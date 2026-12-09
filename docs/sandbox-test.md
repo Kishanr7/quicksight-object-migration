@@ -10,7 +10,7 @@ Use Bash, AWS CLI v2, jq, unzip and sha256sum. Install the release candidate fro
 - Use distinguishable source and target rows. Prepare target S3 data and manifest, Glue tables, Athena workgroup/results access, SQL database, secret, VPC connection/routes, and reader/author groups. The SQL example below uses PostgreSQL on RDS. Include every SQL variant in the fixture if you want all variant checks completed in this pass. [Binding examples and IAM](migration-setup.md)
 - Use an enabled ML-DSA signing key, a signer profile, a target deployment profile and a separate unsigned sandbox deployment profile with equivalent QuickSight access and no KMS approval permissions. The unsigned runner must already permit this target via `QS_MIGRATE_UNSIGNED_ACCOUNTS`. Keep production runner policies intact.
 - Choose a fresh prefix whose target **asset IDs** are empty. Reuse existing infrastructure such as the database and VPC connection. SQL plans reject bundled VPC connection definitions. Use a source fixture whose dependency export can succeed under that constraint. If the export includes a VPC asset, record the blocker before continuing with another fixture.
-- Create a fresh working directory. Use `umask 077` and `mkdir evidence`. Save the following as `a.json`, substituting actual IDs, account numbers, region, profiles, endpoints and ARNs. IDs are QuickSight IDs, not display names. Add `identity_region` if groups live in another region. The evidence profile also needs dashboard definition and grant readback and ingestion history access. Add a target `staging_bucket` for bundles over 20 MiB. Keep the data-source keys identical to the source IDs.
+- Create a fresh working directory. Use `umask 077` and `mkdir evidence`. Save the following as `a.json`, substituting actual IDs, account numbers, region, profiles, endpoints and ARNs. IDs are QuickSight IDs, not display names. Add `identity_region` if groups live in another region. The evidence profile also needs dashboard and analysis definition and grant readback and ingestion history access. Add a target `staging_bucket` for bundles over 20 MiB. Keep the data-source keys identical to the source IDs.
 
 ```json
 {
@@ -55,6 +55,7 @@ snapshot() {
   qs describe-dashboard --dashboard-id "$BOARD" > "evidence/$mark.dashboard.json" &&
   qs describe-dashboard-definition --dashboard-id "$BOARD" > "evidence/$mark.definition.json" &&
   qs describe-dashboard-permissions --dashboard-id "$BOARD" > "evidence/$mark.grants.json" &&
+  qs describe-analysis-definition --analysis-id "$ANALYSIS" > "evidence/$mark.analysis-definition.json" &&
   qs describe-analysis --analysis-id "$ANALYSIS" > "evidence/$mark.analysis.json" &&
   qs describe-analysis-permissions --analysis-id "$ANALYSIS" > "evidence/$mark.authors.json" &&
   qs describe-data-source --data-source-id "$SQL_ID" > "evidence/$mark.sql.json"
@@ -216,12 +217,16 @@ qs-migrate apply --plan restore.plan.json --bundle "$BACKUP" --approval restore.
 qs-migrate verify --plan restore.plan.json 2>&1 | tee evidence/restore-verify.txt
 snapshot restored
 for m in A B restored; do
+  jq -S '.Definition' "evidence/$m.analysis-definition.json" > "evidence/$m.analysis-definition.sorted.json"
+  jq -S '.Permissions | map(.Actions |= sort) | sort_by(.Principal)' "evidence/$m.authors.json" > "evidence/$m.authors.sorted.json"
   jq -S '.Definition' "evidence/$m.definition.json" > "evidence/$m.definition.sorted.json"
   jq -S '.Permissions | map(.Actions |= sort) | sort_by(.Principal)' \
     "evidence/$m.grants.json" > "evidence/$m.grants.sorted.json"
 done
 diff -u evidence/A.definition.sorted.json evidence/restored.definition.sorted.json
 diff -u evidence/A.grants.sorted.json evidence/restored.grants.sorted.json
+diff -u evidence/A.authors.sorted.json evidence/restored.authors.sorted.json
+diff -u evidence/A.analysis-definition.sorted.json evidence/restored.analysis-definition.sorted.json
 for m in A restored; do
   jq -S '.DataSource | {Type,DataSourceParameters,SecretArn,VpcConnectionProperties}' "evidence/$m.sql.json"
   jq -S '.Analysis | {DataSetArns,ThemeArn,TopicArns,Status,Errors}' "evidence/$m.analysis.json"

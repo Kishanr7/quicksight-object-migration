@@ -9,7 +9,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from .approval import ALGORITHM, key_region
 from .aws import check_unsigned_runner, https_client
-from .model import Environment, MigrationError, PERMISSION_ASSETS, approval_mode, permission_grants, permission_rules
+from .model import Environment, MigrationError, PERMISSION_ASSETS, approval_mode, check_permission_rule_count, permission_grants, permission_rules
 
 STEPS = ("export", "plan", "sign", "apply", "verify", "refresh", "backup", "restore")
 LIMITS = ("OK means likely allowed. This check cannot establish effective access under SCPs, "
@@ -190,8 +190,9 @@ def requirements(step, config, plan, env, partition, key):
         if plan and "override_permissions" in plan:
             permission_rules(plan, env)
         for group, entries in settings.get("override_permissions", {}).items():
-            if group not in PERMISSION_ASSETS or not isinstance(entries, list):
+            if group not in PERMISSION_ASSETS:
                 raise MigrationError(f"invalid override_permissions group: {group}")
+            check_permission_rule_count(group, entries)
             kind, stem, _ = PERMISSION_ASSETS[group]
             id_field = stem + "Ids"
             for rule in entries:

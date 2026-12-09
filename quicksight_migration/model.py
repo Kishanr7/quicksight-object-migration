@@ -456,6 +456,14 @@ def permission_grants(value, target, *, kind=None):
     return {(principal, action) for principal in principals for action in actions}
 
 
+def check_permission_rule_count(group, entries):
+    if group == "Analyses":
+        if not isinstance(entries, list) or len(entries) != 1:
+            raise MigrationError("override_permissions.Analyses must contain exactly one rule")
+    elif not isinstance(entries, list) or not 1 <= len(entries) <= 2:
+        raise MigrationError(f"override_permissions.{group} must contain 1 or 2 rules")
+
+
 def permission_rules(plan, target):
     """Resolve reviewed permissions to the exact imported resources they affect."""
     overrides = plan.get("override_permissions")
@@ -475,8 +483,7 @@ def permission_rules(plan, target):
             prefix + name.removeprefix(f"{kind}/").removesuffix(".json")
             for name in plan["planned_assets"] if name.startswith(f"{kind}/")
         }
-        if not isinstance(entries, list) or not 1 <= len(entries) <= 2:
-            raise MigrationError(f"override_permissions.{group} must contain 1 or 2 rules")
+        check_permission_rule_count(group, entries)
         for entry in entries:
             optional = ("Permissions", "LinkSharingConfiguration") if group == "Dashboards" else ("Permissions",)
             object_fields(entry, f"override_permissions.{group} rule", (id_field,), optional)
