@@ -370,7 +370,7 @@ class WireTests(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.env = {
             key: value for key, value in os.environ.items()
-            if not key.upper().startswith("AWS_") and not key.lower().endswith("_proxy")
+            if not key.upper().startswith(("AWS_", "QS_MIGRATE_")) and not key.lower().endswith("_proxy")
         }
         self.env.update({
             "AWS_CONFIG_FILE": str(aws_config),
@@ -779,7 +779,9 @@ class WireTests(unittest.TestCase):
     def test_apply_without_approval_cannot_reach_aws(self):
         self.prepare()
         self.bundle.write_bytes(self.server.bundle)
-        self.plan_bundle()
+        lines = self.plan_bundle().stdout.splitlines()
+        self.assertTrue(lines[0].startswith("Plan "))
+        self.assertEqual(lines[1], "Approval: signed")
         args = ("--plan", self.plan, "--bundle", self.bundle)
         self.run_cli("apply", *args, fail="requires --approval and --trusted-key-arn")
         plan = json.loads(self.plan.read_text())
@@ -798,12 +800,30 @@ class WireTests(unittest.TestCase):
         self.settings["approval"] = "none"
         self.prepare()
         self.bundle.write_bytes(self.server.bundle)
-        self.plan_bundle()
+        lines = self.plan_bundle().stdout.splitlines()
+        self.assertTrue(lines[0].startswith("Plan "))
+        self.assertEqual(lines[1], "Approval: none (unsigned apply allowed with the reviewed plan ID)")
         reviewed = json.loads(self.plan.read_text())["plan_id"]
         args = ("--plan", self.plan, "--bundle", self.bundle, "--unsigned-plan-id", reviewed)
         self.run_cli("apply", *args, "--trusted-key-arn", TRUSTED_KEY, fail="no signing arguments")
         self.assertFalse(self.server.operations)
-        for _ in range(2):
+        for setting, value, message in [
+            ("QS_MIGRATE_REQUIRE_SIGNED", "1", "forbids --unsigned-plan-id"),
+            ("QS_MIGRATE_REQUIRE_SIGNED", "true", "must be 0 or 1"),
+            ("QS_MIGRATE_UNSIGNED_ACCOUNTS", SOURCE, "outside QS_MIGRATE_UNSIGNED_ACCOUNTS"),
+            ("QS_MIGRATE_UNSIGNED_ACCOUNTS", "", "12-digit"),
+            ("QS_MIGRATE_UNSIGNED_ACCOUNTS", TARGET + ",123", "12-digit"),
+            ("QS_MIGRATE_UNSIGNED_ACCOUNTS", TARGET + ",", "12-digit"),
+        ]:
+            with self.subTest(setting=setting, value=value):
+                self.env[setting] = value
+                self.run_cli("apply", *args, fail=message)
+                self.assertFalse(self.server.operations)
+                del self.env[setting]
+        for allowlist in (None, f"{SOURCE}, {TARGET}"):
+            if allowlist is not None:
+                self.env["QS_MIGRATE_UNSIGNED_ACCOUNTS"] = allowlist
+                self.env["QS_MIGRATE_REQUIRE_SIGNED"] = "0"
             result = self.run_cli("apply", *args)
             self.assertIn("without signed approval", result.stderr)
             self.assertIn("Verified 1 S3 manifest binding", result.stdout)

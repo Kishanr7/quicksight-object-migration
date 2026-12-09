@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import os
+import re
 import ssl
 import sys
 import tempfile
@@ -242,6 +243,22 @@ def sign_plan(bundle, plan, key_arn, profile, validity):
     return sign_approval(https_client(session, "kms"), claims)
 
 
+def check_unsigned_runner(account_id):
+    require_signed = os.environ.get("QS_MIGRATE_REQUIRE_SIGNED", "0")
+    if require_signed == "1":
+        raise MigrationError("QS_MIGRATE_REQUIRE_SIGNED=1 forbids --unsigned-plan-id")
+    if require_signed != "0":
+        raise MigrationError("QS_MIGRATE_REQUIRE_SIGNED must be 0 or 1")
+    value = os.environ.get("QS_MIGRATE_UNSIGNED_ACCOUNTS")
+    if value is None:
+        return
+    accounts = [account.strip() for account in value.split(",")]
+    if any(not re.fullmatch(r"[0-9]{12}", account) for account in accounts):
+        raise MigrationError("QS_MIGRATE_UNSIGNED_ACCOUNTS must list comma-separated 12-digit account IDs")
+    if account_id not in accounts:
+        raise MigrationError(f"target account {account_id} is outside QS_MIGRATE_UNSIGNED_ACCOUNTS")
+
+
 def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=None, unsigned_plan_id=None):
     check_plan_bundle(bundle, plan, int(time.time()))
     mode = approval_mode(plan)
@@ -259,6 +276,7 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
     target = Environment.parse(plan["target"], "target")
     permissions = permission_rules(plan, target)
     if claims is None:
+        check_unsigned_runner(target.account_id)
         print(f"WARNING: applying plan {unsigned_plan_id} without signed approval", file=sys.stderr, flush=True)
     session = connect(target)
     if claims is not None:

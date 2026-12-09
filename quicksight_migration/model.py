@@ -34,6 +34,9 @@ def object_fields(value, label, required, optional=()):
         raise MigrationError(f"{label} must be a JSON object")
     missing = set(required) - value.keys()
     extra = value.keys() - set(required) - set(optional)
+    if label == "plan" and extra:
+        raise MigrationError(f"plan contains unknown fields {sorted(extra)} from a different version; "
+                             "regenerate the plan with the version used for apply")
     if missing or extra:
         raise MigrationError(f"{label}: missing fields {sorted(missing)}, unknown fields {sorted(extra)}")
     return value
@@ -419,13 +422,13 @@ def load_plan(path):
     if not isinstance(plan, dict):
         raise MigrationError("plan must be a JSON object")
     payload = {key: value for key, value in plan.items() if key != "plan_id"}
-    if payload.get("schema_version") != 1 or plan.get("plan_id") != plan_digest(payload):
-        raise MigrationError("plan is unsupported or changed after creation; generate it again")
     object_fields(
         payload, "plan",
         ("schema_version", "created_at", "source", "target", "bundle_sha256",
          "override_parameters", "expected_bindings"),
         ("override_permissions", "staging_bucket", "nonce", "planned_assets", "approval"),
     )
+    if payload.get("schema_version") != 1 or plan.get("plan_id") != plan_digest(payload):
+        raise MigrationError("plan is unsupported or changed after creation; generate it again")
     approval_mode(plan)
     return plan

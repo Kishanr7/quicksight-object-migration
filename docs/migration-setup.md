@@ -44,6 +44,20 @@ The ID binds this decision to the exact plan. Supply it again to resume the
 same job. The sandbox profile needs the usual QuickSight and data permissions;
 KMS approval-key permissions are optional for this workflow.
 
+Set `QS_MIGRATE_REQUIRE_SIGNED=1` in the production runner environment to reject
+unsigned apply. On sandbox runners, set `QS_MIGRATE_UNSIGNED_ACCOUNTS` to a
+comma-separated list of permitted 12-digit target account IDs. An unset allowlist
+permits any target for an otherwise valid unsigned apply. Empty or malformed
+lists reject unsigned apply. A signed-only runner takes precedence over the list.
+These controls belong in trusted runner settings, outside the config and plan.
+
+The plan summary shows its approval mode. A signed approval expires after at most
+24 hours. A reviewed unsigned plan ID stays usable for the plan's 13-day apply
+window, measured from plan creation. Generate and review a fresh sandbox plan for
+each deployment instead of reusing an old one.
+
+Use the same CLI version to plan and apply. Regenerate plans with unknown fields.
+
 ## Cross-account promotion
 
 Start with [the cross-account config](../examples/migration.json). Set the
