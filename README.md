@@ -2,7 +2,7 @@
 
 `qs-migrate` promotes S3-backed Amazon QuickSight dashboards between AWS
 environments. It exports dashboard dependencies, produces a reviewable plan,
-requires a signed approval before import, and reads back the published dashboard
+requires a signed approval by default before import, and reads back the published dashboard
 to verify its S3 manifest bindings.
 
 ## Install
@@ -37,7 +37,7 @@ You can also start with a QuickSight JSON export made with all dependencies
 and without source permissions.
 Review the bundle inventory and bindings listed in the plan JSON before applying.
 The planner rejects unrelated datasets and exported permissions. Apply verifies
-the planned bundle, trusted signature, and target AWS identity before it starts
+the planned bundle, applicable approval, and target AWS identity before it starts
 an import. It imports every asset in the reviewed bundle. The destination
 IDs are preserved unless you set `prefix`. Use a prefix for imports into
 the same account and region. A migration can update existing target assets
@@ -69,6 +69,38 @@ requires a corrective import. Verify is a read-only recheck.
 
 [KMS key specs](https://docs.aws.amazon.com/kms/latest/developerguide/symm-asymm-choose-key-spec.html)
 and [ML-DSA permissions guidance](https://aws.amazon.com/blogs/security/quantum-resistant-signing-on-aws-part-2-enforce-your-ml-dsa-algorithm-policy-with-scps-and-iam/).
+
+### Optional approval for a sandbox
+
+Keep signed approval (the default) for production. To opt out for a sandbox,
+set the top-level configuration field `"approval": "none"` and generate a new
+plan. Review its destination, grants, bundle and plan ID. Supply the ID recorded
+at review time when applying:
+
+```sh
+qs-migrate apply --plan sandbox.plan.json --bundle dashboards.qs --unsigned-plan-id "$REVIEWED_PLAN_ID"
+```
+
+Unsigned apply prints a warning and skips KMS. Keep the reviewed ID in the
+deployment owner's trusted settings. Reading it from the incoming plan during
+deployment defeats the independent check. Legacy plans require signed approval.
+
+Set `QS_MIGRATE_REQUIRE_SIGNED=1` in the production runner environment to reject
+unsigned apply. On sandbox runners, set `QS_MIGRATE_UNSIGNED_ACCOUNTS` to a
+comma-separated list of permitted 12-digit target account IDs. An unset allowlist
+permits any target for an otherwise valid unsigned apply. Empty or malformed
+lists reject unsigned apply. A signed-only runner takes precedence over the list.
+These controls belong in trusted runner settings, outside the config and plan.
+
+The plan summary shows its approval mode. A signed approval expires after at most
+24 hours. A reviewed unsigned plan ID stays usable for the plan's 13-day apply
+window, measured from plan creation. Generate and review a fresh sandbox plan for
+each deployment instead of reusing an old one.
+
+### Upgrading from 0.4.1
+
+Run plan and apply with the same tool version. Version 0.4.1 rejects the approval
+field in newer plans. Regenerate the plan after aligning versions and review it again.
 
 ### Credentials, permissions, and retries
 

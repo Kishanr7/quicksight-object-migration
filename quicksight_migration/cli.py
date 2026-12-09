@@ -53,8 +53,9 @@ def parser():
     apply = commands.add_parser("apply", help="run the planned import and verify the result")
     apply.add_argument("--bundle", required=True, type=Path)
     apply.add_argument("--plan", required=True, type=Path)
-    apply.add_argument("--approval", required=True, type=Path, help="detached signed approval")
-    apply.add_argument("--trusted-key-arn", required=True, help="full KMS key ARN from protected deployment settings")
+    apply.add_argument("--approval", type=Path, help="detached signed approval")
+    apply.add_argument("--trusted-key-arn", help="full KMS key ARN from protected deployment settings")
+    apply.add_argument("--unsigned-plan-id", help="reviewed plan ID for an explicitly unsigned deployment")
     verify = commands.add_parser("verify", help="read back the target without modifying AWS")
     verify.add_argument("--plan", required=True, type=Path)
     for command in (export, apply):
@@ -77,6 +78,9 @@ def main(argv=None):
                 stream.write("\n")
             target = plan["target"]
             print(f"Plan {plan['plan_id']} for {target['account_id']}/{target['region']}: {args.output}")
+            mode = plan["approval"]
+            detail = " (unsigned apply allowed with the reviewed plan ID)" if mode == "none" else ""
+            print(f"Approval: {mode}{detail}")
             print(f"Bundle contains {len(plan['planned_assets'])} asset file(s).")
             for dashboard, bindings in sorted(plan["expected_bindings"].items()):
                 for binding in bindings:
@@ -95,7 +99,8 @@ def main(argv=None):
             if args.command == "apply":
                 checked = apply_plan(
                     args.bundle, plan, args.timeout, args.poll_interval,
-                    approval=read_approval(args.approval), trusted_key=args.trusted_key_arn,
+                    approval=read_approval(args.approval) if args.approval is not None else None,
+                    trusted_key=args.trusted_key_arn, unsigned_plan_id=args.unsigned_plan_id,
                 )
             else:
                 checked = verify_plan(plan)

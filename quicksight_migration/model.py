@@ -95,11 +95,19 @@ def manifest_parts(location):
     return bucket, key
 
 
+def approval_mode(settings):
+    mode = settings.get("approval", "signed")
+    if mode not in ("signed", "none"):
+        raise MigrationError('approval must be "signed" or "none"')
+    return mode
+
+
 def config_from(path):
     config = object_fields(
         read_json(path), "configuration", ("source", "target", "dashboard_ids", "bindings"),
-        ("prefix", "override_permissions", "staging_bucket"),
+        ("prefix", "override_permissions", "staging_bucket", "approval"),
     )
+    approval_mode(config)
     source = Environment.parse(config["source"], "source")
     target = Environment.parse(config["target"], "target")
     prefix = config.get("prefix", "")
@@ -389,6 +397,7 @@ def build_plan(bundle, config):
         raise MigrationError("bundle changed while planning")
     payload = {
         "schema_version": 1,
+        "approval": approval_mode(config),
         "created_at": int(time.time()),
         "nonce": secrets.token_hex(16),
         "source": config["source"],
@@ -412,10 +421,13 @@ def load_plan(path):
     payload = {key: value for key, value in plan.items() if key != "plan_id"}
     if payload.get("schema_version") != 1 or plan.get("plan_id") != plan_digest(payload):
         raise MigrationError("plan is unsupported or changed after creation; generate it again")
-    object_fields(
-        payload, "plan",
-        ("schema_version", "created_at", "source", "target", "bundle_sha256",
-         "override_parameters", "expected_bindings"),
-        ("override_permissions", "staging_bucket", "nonce", "planned_assets"),
-    )
+    required = {"schema_version", "created_at", "source", "target", "bundle_sha256",
+                "override_parameters", "expected_bindings"}
+    optional = {"override_permissions", "staging_bucket", "nonce", "planned_assets", "approval"}
+    extra = payload.keys() - required - optional
+    if extra:
+        raise MigrationError(f"plan contains unknown fields {sorted(extra)} from a different version; "
+                             "regenerate the plan with the version used for apply")
+    object_fields(payload, "plan", required, optional)
+    approval_mode(plan)
     return plan

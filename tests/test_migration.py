@@ -516,6 +516,38 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(MigrationError, "includes source permissions"):
             self.apply_approved(plan)
 
+    def test_added_field_with_original_plan_id_reports_changed_plan(self):
+        plan = self.plan()
+        plan["future_option"] = True
+        self.plan_path.write_text(json.dumps(plan))
+        with self.assertRaisesRegex(MigrationError, "plan is unsupported or changed after creation; generate it again"):
+            load_plan(self.plan_path)
+
+    def test_unknown_plan_field_requests_regeneration_with_matching_version(self):
+        plan = self.plan()
+        plan.pop("plan_id")
+        plan["future_option"] = True
+        plan["plan_id"] = plan_digest(plan)
+        self.plan_path.write_text(json.dumps(plan))
+        with self.assertRaisesRegex(MigrationError, "future_option.*different version.*regenerate the plan"):
+            load_plan(self.plan_path)
+
+    def test_legacy_plan_requires_signature(self):
+        plan = self.plan()
+        self.assertEqual(plan.pop("approval"), "signed")
+        plan.pop("plan_id")
+        plan["plan_id"] = plan_digest(plan)
+        self.plan_path.write_text(json.dumps(plan))
+        legacy = load_plan(self.plan_path)
+        with self.assertRaisesRegex(MigrationError, "signed apply requires"):
+            apply_plan(self.bundle, legacy, 1, 1)
+
+    def test_invalid_approval_setting_fails_planning(self):
+        self.config["approval"] = False
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, 'approval must be "signed" or "none"'):
+            self.plan()
+
     def test_theme_prefix_collision(self):
         self.config["target"] = self.config["source"]
         self.config["prefix"] = "qa-"
