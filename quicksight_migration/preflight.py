@@ -7,7 +7,7 @@ unrelated project; do not depend on it by name.
 
 import json
 from pathlib import PurePosixPath
-from zipfile import ZipFile
+from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile
 
 # Expansion limits for bundle contents. zipfile stops reading a member at its
 # declared size and fails the CRC check if the data runs longer, so checking
@@ -26,6 +26,10 @@ def open_bundle(path):
             raise ValueError(f"bundle contains more than {MAX_MEMBERS} files")
         total = 0
         for member in members:
+            if member.flag_bits & 0x1:
+                raise ValueError(f"{member.filename} is encrypted; export the bundle again")
+            if member.compress_type not in {ZIP_STORED, ZIP_DEFLATED, ZIP_BZIP2, ZIP_LZMA}:
+                raise ValueError(f"{member.filename} uses an unsupported compression method")
             if member.file_size > MAX_MEMBER_BYTES:
                 raise ValueError(f"{member.filename} expands past {MAX_MEMBER_BYTES // 2**20} MiB")
             total += member.file_size

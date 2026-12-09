@@ -87,8 +87,11 @@ class Environment:
 def manifest_parts(location):
     location = text(location, "manifest")
     bucket, _, key = location.removeprefix("s3://").partition("/")
-    if not location.startswith("s3://") or not bucket or not key or any(c.isspace() for c in bucket):
+    if not location.startswith("s3://") or not bucket or not key:
         raise MigrationError("manifest must be an exact s3://bucket/key")
+    # Characters allowed in any S3 bucket name, including legacy us-east-1 buckets.
+    if not re.fullmatch(r"[A-Za-z0-9._-]{3,255}", bucket):
+        raise MigrationError(f"manifest bucket is not a valid S3 bucket name: {bucket!r}")
     return bucket, key
 
 
@@ -209,6 +212,10 @@ def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix=""):
             name = member.filename
             if not name.endswith(".json") or any(ord(char) < 32 for char in name):
                 raise MigrationError("bundle contains a file outside the QuickSight JSON inventory")
+            if name.count("/") > 1:
+                raise MigrationError(
+                    f"bundle contains a nested file {name}; expected QuickSight JSON files named <type>/<id>.json"
+                )
             if name.startswith("dataset/"):
                 dataset_entries.add(name.removeprefix("dataset/").removesuffix(".json"))
             with archive.open(member) as stream:

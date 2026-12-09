@@ -15,6 +15,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
@@ -78,6 +79,7 @@ class Sandbox(ThreadingHTTPServer):
         self.download_redirect = None
         self.source_account = SOURCE
         self.permission_drift = False
+        self.throttled_reads = 0
         self.deploy_prefixes = {TARGET_KEY: ""}
         self.approval_keys = {TRUSTED_KEY: TARGET_KEY}
 
@@ -256,6 +258,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond({**job, "JobStatus": "SUCCESSFUL", "DownloadUrl": self.server.endpoint + "/download.qs"})
         if not path.startswith(f"/accounts/{TARGET}/") or self.role_key() not in self.server.deploy_prefixes:
             return self.error("AccessDeniedException", 403)
+        if self.server.throttled_reads:
+            self.server.throttled_reads -= 1
+            self.server.operations.append(("throttled", path))
+            return self.error("ThrottlingException", 429)
         resource, _, asset_id = path.removeprefix(f"/accounts/{TARGET}/").partition("/")
         required_prefix = self.server.deploy_prefixes[self.role_key()]
         if resource == "asset-bundle-import-jobs":
@@ -595,6 +601,26 @@ class WireTests(unittest.TestCase):
         self.server.outcomes = ["SUCCESSFUL"]
         self.assertIn("Verified 1", self.apply().stdout)
         self.assertEqual(len(self.server.calls("import")), 1)
+
+    def test_throttled_reads_are_retried_without_a_second_import(self):
+        self.prepare()
+        self.generate_plan()
+        self.server.outcomes = ["IN_PROGRESS", "SUCCESSFUL"]
+        self.server.throttled_reads = 1
+        self.server.lost_start_response = False
+        real_respond = Handler.respond
+
+        # Throttle the first read after each successful one, across the whole apply and verify.
+        def respond(handler, body, status=200, headers=None):
+            real_respond(handler, body, status, headers)
+            if handler.command == "GET" and status == 200 and handler.path.startswith(f"/accounts/{TARGET}/"):
+                handler.server.throttled_reads = 1
+
+        with patch.object(Handler, "respond", respond):
+            self.assertIn("Verified 1", self.apply().stdout)
+            self.assertIn("Verified 1", self.run_cli("verify", "--plan", self.plan).stdout)
+        self.assertEqual(len(self.server.calls("import")), 1)
+        self.assertGreaterEqual(len(self.server.calls("throttled")), 8)
 
     def test_aws_access_denied_never_verifies(self):
         self.prepare()

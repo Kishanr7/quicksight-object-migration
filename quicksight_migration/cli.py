@@ -105,7 +105,10 @@ def main(argv=None):
     except ClientError as exc:
         print(f"qs-migrate: AWS {exc.operation_name}: {exc.response['Error']['Code']}", file=sys.stderr)
         return 1
-    except (ValueError, OSError, BadZipFile, BotoCoreError, KeyError, TypeError) as exc:
+    except KeyError as exc:
+        print(f"qs-migrate: required field {exc} is missing", file=sys.stderr)
+        return 1
+    except (ValueError, OSError, BadZipFile, BotoCoreError, TypeError) as exc:
         print(f"qs-migrate: {exc}", file=sys.stderr)
         return 1
     return 0
