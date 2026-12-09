@@ -9,6 +9,7 @@ from zipfile import BadZipFile
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+from .preview import preview_target
 from .approval import read_approval
 from .aws import apply_plan, export_bundle, private_opener, sign_plan, verify_plan
 from .model import build_plan, config_from, identifier, load_plan
@@ -43,6 +44,9 @@ def parser():
     plan.add_argument("--config", required=True, type=Path)
     plan.add_argument("--bundle", required=True, type=Path)
     plan.add_argument("--output", required=True, type=Path)
+    plan.add_argument("--offline", action="store_true", help="skip all target AWS calls and credential discovery")
+    diff = commands.add_parser("diff", help="preview target creates and replacements without writing to AWS")
+    diff.add_argument("--plan", required=True, type=Path)
     sign = commands.add_parser("sign", help="approve the reviewed plan with an AWS KMS ML-DSA key")
     sign.add_argument("--plan", required=True, type=Path)
     sign.add_argument("--bundle", required=True, type=Path)
@@ -73,6 +77,8 @@ def main(argv=None):
             print(f"Exported {args.output}")
         elif args.command == "plan":
             plan = build_plan(args.bundle, config_from(args.config))
+            if args.output.exists():
+                raise FileExistsError(f"output already exists: {args.output}")
             with open(args.output, "x", encoding="utf-8", opener=private_opener) as stream:
                 json.dump(plan, stream, indent=2, sort_keys=True)
                 stream.write("\n")
@@ -85,6 +91,20 @@ def main(argv=None):
             for dashboard, bindings in sorted(plan["expected_bindings"].items()):
                 for binding in bindings:
                     print(f"  {dashboard} -> {' -> '.join(binding['path'])}: {binding['manifest']}")
+            if not args.offline:
+                sys.stdout.flush()
+                try:
+                    preview, _ = preview_target(plan, require_complete=True)
+                except Exception as exc:
+                    reason = " ".join(str(exc).splitlines()) or type(exc).__name__
+                    print(f'Target preview skipped: {reason}. Run qs-migrate diff --plan "{args.output}" '
+                          "with target credentials.", file=sys.stderr)
+                else:
+                    print(preview)
+        elif args.command == "diff":
+            preview, unknown = preview_target(load_plan(args.plan))
+            print(preview)
+            return int(unknown > 0)
         elif args.command == "sign":
             if args.output.exists():
                 raise FileExistsError(f"output already exists: {args.output}")

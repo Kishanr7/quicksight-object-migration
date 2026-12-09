@@ -9,7 +9,9 @@ to verify its S3 manifest bindings.
 
 Requires Python 3.10 or newer. The wheel installs the AWS SDK and includes
 the offline bundle checks from qs-preflight. Export, apply, and
-verify use the AWS credential chain or named profiles. Plan works offline.
+verify use the AWS credential chain or named profiles. Plan needs no AWS access.
+It attempts a read-only preview with target credentials after saving the plan.
+Use `plan --offline` to skip this attempt.
 
 ```sh
 python -m pip install quicksight-object-migration
@@ -48,6 +50,26 @@ dashboard, configured S3 access roles, and explicit permission overrides.
 A read-back mismatch fails apply and leaves
 the job ID in the output. A successful AWS import with a read-back mismatch
 requires a corrective import. Verify is a read-only recheck.
+
+### Preview destination changes
+
+Run `qs-migrate diff --plan prod.plan.json` to check every planned destination
+ID using the target profile. The preview applies the configured prefix and
+reports CREATE or REPLACE. Existing data sources also show current and planned
+S3 manifest and role values. An unspecified planned role means the import
+supplies no explicit role override. The counts describe the target at the time
+of the check. Rerun diff just before approval if the target may have changed.
+
+The automatic preview runs after the plan summary. A preview failure prints a
+warning and the saved plan remains usable.
+
+Standalone `diff` requires target STS and Describe access. Only a resource-not-found
+response counts as CREATE. Credential, identity and service errors fail the command.
+An unsupported inventory entry is reported as UNKNOWN alongside the results for
+other assets. Any UNKNOWN makes diff exit nonzero. For existing data sources,
+diff shows the current type and flags a mismatch with the planned S3 type.
+Refresh schedule lookup assumes `refreshSchedule/<id>.json` files containing
+`dataSetId` or `dataSetArn`. This assumption still needs checking against a real export.
 
 ### Set up the approval roles
 

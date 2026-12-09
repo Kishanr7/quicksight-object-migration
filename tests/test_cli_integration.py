@@ -312,7 +312,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.drift == "manifest":
                 location["Bucket"] = DEV
             return self.respond({"DataSource": {
-                "Arn": arn("datasource", asset_id, TARGET), "Type": "S3",
+                "Arn": arn("datasource", asset_id, TARGET),
+                "Type": "ATHENA" if self.server.drift == "source-type" else "S3",
                 "Status": "UPDATE_FAILED" if self.server.drift == "source" else "UPDATE_SUCCESSFUL",
                 "DataSourceParameters": {"S3Parameters": {
                     **params, "ManifestFileLocation": location,
@@ -404,9 +405,9 @@ class WireTests(unittest.TestCase):
         return self.run_cli("export", "--config", self.config, "--output", self.bundle,
                             "--timeout", 3, "--poll-interval", 1, *args, fail=fail)
 
-    def plan_bundle(self, fail=None):
+    def plan_bundle(self, fail=None, *, offline=True):
         return self.run_cli("plan", "--config", self.config, "--bundle", self.bundle,
-                            "--output", self.plan, fail=fail)
+                            "--output", self.plan, *(["--offline"] if offline else []), fail=fail)
 
     def sign(self, profile="test-approver", fail=None, *, key=TRUSTED_KEY):
         return self.run_cli(
@@ -423,6 +424,106 @@ class WireTests(unittest.TestCase):
         self.bundle.write_bytes(self.server.bundle)
         self.plan_bundle()
         self.sign()
+
+    def test_unsigned_plan_with_refresh_schedule_previews_and_applies(self):
+        self.settings["approval"] = "none"
+        self.settings["prefix"] = "qa-"
+        assets = fixture_assets()
+        assets["refreshSchedule/nightly"] = {"dataSetId": "base"}
+        self.prepare(assets=assets)
+        self.bundle.write_bytes(self.server.bundle)
+
+        lines = self.plan_bundle(offline=False).stdout.splitlines()
+        self.assertTrue(lines[0].startswith("Plan "))
+        self.assertEqual(lines[1], "Approval: none (unsigned apply allowed with the reviewed plan ID)")
+        schedule = "CREATE  refreshSchedule/qa-base/qa-nightly"
+        self.assertIn(schedule, lines)
+        self.assertIn("5 create, 0 replace, 0 unknown", lines[-1])
+        self.assertIn(schedule, self.run_cli("diff", "--plan", self.plan).stdout)
+
+        plan = json.loads(self.plan.read_text())
+        self.assertEqual(plan["refresh_schedule_datasets"], {"refreshSchedule/nightly.json": "base"})
+        result = self.run_cli("apply", "--plan", self.plan, "--bundle", self.bundle,
+                              "--unsigned-plan-id", plan["plan_id"])
+        self.assertIn("without signed approval", result.stderr)
+        self.assertIn("Verified 1 S3 manifest binding", result.stdout)
+        self.assertEqual(len(self.server.calls("import")), 1)
+        self.assertFalse(self.server.calls("kms-verify"))
+
+    def test_online_plan_and_diff_preview_prefixed_assets(self):
+        self.settings["prefix"] = "qa-"
+        role = f"arn:aws:iam::{TARGET}:role/reader"
+        self.settings["bindings"]["sales"]["role_arn"] = role
+        self.prepare()
+        self.bundle.write_bytes(self.server.bundle)
+        before = self.plan_bundle(offline=False).stdout
+        self.assertIn("CREATE  dashboard/qa-operations", before)
+        self.assertIn("4 create, 0 replace", before)
+        self.assertFalse(self.server.calls("import"))
+        self.sign()
+        self.apply()
+        self.server.drift = "manifest"
+        after = self.run_cli("diff", "--plan", self.plan).stdout
+        self.assertIn("REPLACE datasource/qa-sales", after)
+        self.assertIn(f"s3://{DEV}/{KEY} -> s3://{PROD}/{KEY}", after)
+        self.assertIn(f"role: {role} -> {role}", after)
+        self.server.drift = "data-role"
+        drifted = self.run_cli("diff", "--plan", self.plan).stdout
+        self.assertIn(f"role: arn:aws:iam::{TARGET}:role/wrong -> {role}", drifted)
+        self.assertIn("type: S3 -> S3", after)
+        self.server.drift = "source-type"
+        changed = self.run_cli("diff", "--plan", self.plan).stdout
+        self.assertIn("type: ATHENA -> S3 (type mismatch)", changed)
+        self.assertIn("0 create, 4 replace, 0 unknown", after)
+        self.assertEqual(len(self.server.calls("import")), 1)
+
+    def test_unresolved_inventory_warns_on_plan_and_diff_reports_other_assets(self):
+        for name, asset, reason in [
+            ("future/item", {}, "unknown asset type"),
+            ("refreshSchedule/night", {"dataSetId": "other"}, "belongs to dataset other, which is not in this plan"),
+            ("refreshSchedule/night", {}, "names no dataset"),
+        ]:
+            with self.subTest(name=name, reason=reason):
+                assets = fixture_assets()
+                assets[name] = asset
+                self.prepare(assets=assets)
+                self.bundle.write_bytes(self.server.bundle)
+                self.plan_bundle()
+                offline = json.loads(self.plan.read_text())
+                self.plan.unlink()
+                result = self.plan_bundle(offline=False)
+                self.assertEqual(len(result.stderr.splitlines()), 1)
+                self.assertIn("Target preview skipped:", result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("qs-migrate diff --plan", result.stderr)
+                online = json.loads(self.plan.read_text())
+                for saved in (online, offline):
+                    digest = saved.pop("plan_id")
+                    self.assertEqual(digest, plan_digest(saved))
+                    del saved["nonce"], saved["created_at"]
+                self.assertEqual(online, offline)
+                result = self.run_cli("diff", "--plan", self.plan, fail="")
+                self.assertIn(f"UNKNOWN {name}.json:", result.stdout)
+                self.assertIn(reason, result.stdout)
+                self.assertIn("CREATE  dashboard/operations", result.stdout)
+                self.assertIn("4 create, 0 replace, 1 unknown", result.stdout)
+                self.plan.unlink()
+
+    def test_diff_access_denied_is_not_a_create(self):
+        self.prepare()
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle()
+        self.server.deploy_prefixes[TARGET_KEY] = "restricted-"
+        self.run_cli("diff", "--plan", self.plan, fail="AccessDeniedException")
+        self.assertFalse(self.server.calls("import"))
+
+    def test_plan_without_target_profile_stays_offline(self):
+        self.settings["target"]["profile"] = "absent"
+        self.prepare()
+        self.bundle.write_bytes(self.server.bundle)
+        self.assertIn("Target preview skipped:", self.plan_bundle(offline=False).stderr)
+        self.assertTrue(self.plan.exists())
+        self.assertFalse(self.server.operations)
 
     def test_complete_promotion_with_two_profiles_over_tls(self):
         self.settings["prefix"] = "prod-"

@@ -81,6 +81,28 @@ S3 access role, and the direct or link-sharing grants in the plan.
 Review group membership and access inherited from folders separately.
 [AWS asset bundle override behavior](https://docs.aws.amazon.com/quicksight/latest/developerguide/assetbundle-import.html#assetbundle-import-permissions)
 
+## Preview destination changes
+
+Run `qs-migrate diff --plan prod.plan.json` to check every planned destination
+ID using the target profile. The preview applies the configured prefix and
+reports CREATE or REPLACE. Existing data sources also show current and planned
+S3 manifest and role values. An unspecified planned role means the import
+supplies no explicit role override. The counts describe the target at the time
+of the check. Rerun diff just before approval if the target may have changed.
+
+Plan needs no AWS access. It saves the plan, prints its summary, then attempts
+a read-only preview with target credentials. A preview failure prints a warning
+and planning still succeeds. Use `plan --offline` to skip credential lookup and
+all AWS calls.
+
+Standalone `diff` requires target STS and Describe access. Only a resource-not-found
+response counts as CREATE. Credential, identity and service errors fail the command.
+An unsupported inventory entry is reported as UNKNOWN alongside the results for
+other assets. Any UNKNOWN makes diff exit nonzero. For existing data sources,
+diff shows the current type and flags a mismatch with the planned S3 type.
+Refresh schedule lookup assumes `refreshSchedule/<id>.json` files containing
+`dataSetId` or `dataSetArn`. This assumption still needs checking against a real export.
+
 ## Dev, QA, and production in one account
 
 Use the [QA config](../examples/same-account-qa.json) and the
