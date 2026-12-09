@@ -539,6 +539,28 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(MigrationError, "REDSHIFT.*not supported yet"):
             self.plan()
 
+    def test_refresh_reconciles_conflict_and_ambiguous_create_without_retry(self):
+        from quicksight_migration.refresh import refresh_dataset
+        dataset = "sales"
+        plan_id = "a" * 64
+        ingestion = "qsm-" + hashlib.sha256(f"{plan_id}/{dataset}".encode()).hexdigest()
+        request = {"AwsAccountId": TARGET, "DataSetId": dataset, "IngestionId": ingestion}
+        client = aws_client("quicksight")
+        for error, status in [("ResourceExistsException", 409), ("InternalFailureException", 500)]:
+            with self.subTest(error=error), Stubber(client) as stub:
+                stub.add_client_error("describe_ingestion", "ResourceNotFoundException", expected_params=request)
+                stub.add_client_error("create_ingestion", error, http_status_code=status,
+                                      expected_params={**request, "IngestionType": "FULL_REFRESH"})
+                stub.add_client_error("describe_ingestion", "ResourceNotFoundException", expected_params=request)
+                stub.add_response("describe_ingestion", {"Ingestion": {
+                    "Arn": arn("dataset", f"{dataset}/ingestion/{ingestion}", TARGET), "CreatedTime": 1,
+                    "IngestionStatus": "COMPLETED", "IngestionId": ingestion,
+                }}, request)
+                with patch("quicksight_migration.refresh.time.sleep"), contextlib.redirect_stdout(io.StringIO()) as output:
+                    refresh_dataset(client, client, TARGET, dataset, plan_id, 5, 1)
+                self.assertIn("RowsIngested=unavailable", output.getvalue())
+                stub.assert_no_pending_responses()
+
     def test_wrong_target_account_is_rejected(self):
         client = aws_client("sts")
         session = Mock()

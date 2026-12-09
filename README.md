@@ -49,7 +49,21 @@ Apply requests AWS rollback for failed import jobs, then checks the published
 dashboard, configured S3 access roles, and explicit permission overrides.
 A read-back mismatch fails apply and leaves
 the job ID in the output. A successful AWS import with a read-back mismatch
-requires a corrective import. Verify is a read-only recheck.
+requires a corrective import. Verify is read-only by default.
+
+### Refresh SPICE after deployment
+
+```sh
+qs-migrate verify --plan prod.plan.json --refresh
+```
+
+After bindings and grants pass verification, refresh starts or resumes one full
+ingestion per SPICE dataset, parents first. Direct-query datasets are skipped.
+The CLI prints ingestion IDs, status, and available ingested, dropped and total
+row counts. Rerun the same command after a timeout to resume. Completed
+ingestions are reported again without a new refresh. Failed or cancelled
+ingestions return a nonzero exit code; correct the cause and generate a fresh
+reviewed plan for a new ingestion ID.
 
 ### Athena bindings
 

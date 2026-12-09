@@ -60,9 +60,10 @@ def parser():
     apply.add_argument("--approval", type=Path, help="detached signed approval")
     apply.add_argument("--trusted-key-arn", help="full KMS key ARN from protected deployment settings")
     apply.add_argument("--unsigned-plan-id", help="reviewed plan ID for an explicitly unsigned deployment")
-    verify = commands.add_parser("verify", help="read back the target without modifying AWS")
+    verify = commands.add_parser("verify", help="verify the target and optionally refresh SPICE datasets")
     verify.add_argument("--plan", required=True, type=Path)
-    for command in (export, apply):
+    verify.add_argument("--refresh", action="store_true", help="start or resume a full refresh of verified SPICE datasets")
+    for command in (export, apply, verify):
         command.add_argument("--timeout", type=positive_seconds, default=900)
         command.add_argument("--poll-interval", type=positive_seconds, default=5)
     return root
@@ -141,7 +142,7 @@ def main(argv=None):
                     trusted_key=args.trusted_key_arn, unsigned_plan_id=args.unsigned_plan_id,
                 )
             else:
-                checked = verify_plan(plan)
+                checked = verify_plan(plan, refresh=args.refresh, timeout=args.timeout, interval=args.poll_interval)
             has_athena = any(binding.get("type") == "athena"
                              for bindings in plan["expected_bindings"].values() for binding in bindings)
             label = "data source" if has_athena else "S3 manifest"
