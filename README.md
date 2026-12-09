@@ -216,6 +216,14 @@ patched runtime linked to OpenSSL 3.5 or newer and see
 [AWS's hybrid TLS guidance](https://docs.aws.amazon.com/sdkref/latest/guide/pqtls-details.html)
 for runtime requirements and handshake verification.
 
+## Backup and rollback
+
+Add `--backup snapshots` to the reviewed `apply` command to save the current target assets it will replace, including their QuickSight permissions. Set `QS_MIGRATE_REQUIRE_BACKUP=1` on production runners. Grant the target role `quicksight:StartAssetBundleExportJob`, `quicksight:DescribeAssetBundleExportJob`, and the asset-specific Describe actions used by `diff`.
+
+Keep the resulting `<plan_id>.backup.qs` and `.backup.json` together. To roll back, run `qs-migrate restore-plan --backup snapshots/<plan_id>.backup.qs --config config.json --output restore.json`. Review the plan and the assets listed as left in place. Sign the restore plan, apply it with the backup bundle, then run `qs-migrate verify --plan restore.json`. The ordinary unsigned sandbox policy also applies. Restore reads data source bindings from the backup and imports into the recorded target without a prefix.
+
+Newly created assets stay in place. Restoring definitions cannot reverse a SPICE data refresh or recover data source credentials changed outside QuickSight. [Full rollback commands and permissions](docs/migration-setup.md#backup-and-rollback)
+
 ## Supported scope
 
 The tool handles S3 manifest and Athena dashboards, including mixed-source dashboards, and their bundled dependencies

@@ -120,7 +120,7 @@ def private_opener(path, flags):
     return os.open(path, flags, 0o600)
 
 
-def download_bundle(url, output):
+def download_bundle(url, output, *, backup=False):
     if not isinstance(url, str) or urllib.parse.urlsplit(url).scheme != "https":
         raise MigrationError("AWS did not return an HTTPS bundle download URL")
     if output.exists():
@@ -137,7 +137,7 @@ def download_bundle(url, output):
                     stream.write(chunk)
         except (urllib.error.URLError, TimeoutError) as exc:
             raise MigrationError("bundle download failed; resume the export to refresh the URL") from exc
-        load_bundle(candidate)
+        load_bundle(candidate, require_dashboard=not backup)
         os.link(candidate, output)
 
 
@@ -156,6 +156,10 @@ def export_bundle(config, output, timeout, interval, job_id=None):
         f"arn:{partition}:quicksight:{source.region}:{source.account_id}:dashboard/{dashboard_id}"
         for dashboard_id in config["dashboard_ids"]
     ]
+    export_assets(client, reader, source, arns, output, timeout, interval, job_id=job_id)
+
+
+def export_assets(client, reader, source, arns, output, timeout, interval, *, job_id=None, backup=False):
     if job_id is None:
         job_id = "qsm-export-" + uuid.uuid4().hex
         print(f"Export job {job_id}", flush=True)
@@ -163,8 +167,8 @@ def export_bundle(config, output, timeout, interval, job_id=None):
             AwsAccountId=source.account_id,
             AssetBundleExportJobId=job_id,
             ResourceArns=arns,
-            IncludeAllDependencies=True,
-            IncludePermissions=False,
+            IncludeAllDependencies=not backup,
+            IncludePermissions=backup,
             ExportFormat="QUICKSIGHT_JSON",
         )
     result = wait_for_job(
@@ -174,11 +178,11 @@ def export_bundle(config, output, timeout, interval, job_id=None):
         job_id, timeout, interval,
     )
     if (set(result.get("ResourceArns", ())) != set(arns)
-            or result.get("IncludeAllDependencies") is not True
-            or result.get("IncludePermissions", False)
+            or result.get("IncludeAllDependencies") != (not backup)
+            or result.get("IncludePermissions", False) != backup
             or result.get("ExportFormat") != "QUICKSIGHT_JSON"):
-        raise MigrationError(f"export job {job_id} does not match the requested dashboard export")
-    download_bundle(result.get("DownloadUrl"), output)
+        raise MigrationError(f"export job {job_id} does not match the requested asset export")
+    download_bundle(result.get("DownloadUrl"), output, backup=backup)
 
 
 def import_source(bundle, plan, session, target):
@@ -218,6 +222,10 @@ def check_plan_bundle(bundle, plan, now):
         raise MigrationError("plan timestamp is outside the safe import window; generate a fresh plan")
     if bundle_digest(bundle) != plan["bundle_sha256"]:
         raise MigrationError("bundle changed after planning")
+    if "restore" in plan:
+        from .backup import validate_restore
+        validate_restore(bundle, plan)
+        return
     prefix = plan["override_parameters"].get("ResourceIdOverrideConfiguration", {}).get(
         "PrefixForAllResources", ""
     )
@@ -261,7 +269,12 @@ def check_unsigned_runner(account_id):
         raise MigrationError(f"target account {account_id} is outside QS_MIGRATE_UNSIGNED_ACCOUNTS")
 
 
-def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=None, unsigned_plan_id=None):
+def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=None, unsigned_plan_id=None, backup=None):
+    policy = os.environ.get("QS_MIGRATE_REQUIRE_BACKUP", "0")
+    if policy not in {"0", "1"}:
+        raise MigrationError("QS_MIGRATE_REQUIRE_BACKUP must be 0 or 1")
+    if policy == "1" and backup is None:
+        raise MigrationError("QS_MIGRATE_REQUIRE_BACKUP=1 requires --backup DIR")
     check_plan_bundle(bundle, plan, int(time.time()))
     mode = approval_mode(plan)
     claims = None
@@ -294,6 +307,11 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
     except ClientError as exc:
         if exc.response["Error"]["Code"] != "ResourceNotFoundException":
             raise
+        if backup is not None:
+            from .backup import backup_target
+            if claims is not None:
+                check_approval_window(claims)
+            backup_target(backup, plan, target, client, reader, timeout, interval)
         try:
             overrides = {"OverridePermissions": plan["override_permissions"]} if "override_permissions" in plan else {}
             if claims is not None:
@@ -419,6 +437,9 @@ def verify_plan(plan, *, refresh=False, timeout=900, interval=5, attempt=1, on_v
 
 
 def verify_deployment(client, target, plan, permissions, *, refresh_inputs=None):
+    if "restore" in plan:
+        from .backup import verify_restore
+        return verify_restore(client, target, plan, refresh_inputs)
     roles = {}
     for override in plan["override_parameters"]["DataSources"]:
         parameters = override["DataSourceParameters"]

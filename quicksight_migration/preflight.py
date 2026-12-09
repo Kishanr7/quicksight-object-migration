@@ -56,7 +56,7 @@ def unique_fields(pairs):
     return obj
 
 
-def load_bundle(path):
+def load_bundle(path, *, require_dashboard=True):
     assets = {"dashboard": {}, "dataset": {}, "datasource": {}}
     id_fields = {"dashboard": "dashboardId", "dataset": "dataSetId", "datasource": "dataSourceId"}
     with open_bundle(path) as archive:
@@ -74,7 +74,7 @@ def load_bundle(path):
             if asset.get(id_fields[kind], entry.stem) != entry.stem:
                 raise ValueError(f"{member.filename} has a conflicting resource ID")
             assets[kind][entry.stem] = asset
-    if not assets["dashboard"]:
+    if require_dashboard and not assets["dashboard"]:
         raise ValueError("bundle contains no dashboard definitions")
     return assets
 

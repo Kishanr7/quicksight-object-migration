@@ -26,7 +26,7 @@ def target_assets(plan):
     overrides = plan["override_parameters"]
     prefix = overrides.get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources", "")
     sources = {item["DataSourceId"]: item["DataSourceParameters"]
-               for item in overrides["DataSources"]}
+               for item in overrides.get("DataSources", [])}
     assets = []
     unknown = []
     bundled = set(inventory)
@@ -47,7 +47,7 @@ def target_assets(plan):
                 reason = "names no dataset" if recorded else "has no parent dataset recorded in this plan"
                 unknown.append(f"UNKNOWN {name}: refresh schedule {name} {reason}")
                 continue
-            if f"dataset/{parent}.json" not in bundled:
+            if f"dataset/{parent}.json" not in bundled and "restore" not in plan:
                 unknown.append(f"UNKNOWN {name}: refresh schedule {name} belongs to dataset {parent}, "
                                "which is not in this plan")
                 continue
@@ -56,6 +56,15 @@ def target_assets(plan):
         planned = sources[asset_id] if field == "DataSourceId" else None
         assets.append((label, method, params, planned))
     return assets, unknown
+
+
+def describe_target(client, target, method, params):
+    try:
+        return getattr(client, method)(AwsAccountId=target.account_id, **params)
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "ResourceNotFoundException":
+            raise
+        return None
 
 
 def preview_target(plan, *, require_complete=False):
@@ -67,11 +76,8 @@ def preview_target(plan, *, require_complete=False):
     lines = []
     created = 0
     for label, method, params, planned in assets:
-        try:
-            response = getattr(client, method)(AwsAccountId=target.account_id, **params)
-        except ClientError as exc:
-            if exc.response["Error"]["Code"] != "ResourceNotFoundException":
-                raise
+        response = describe_target(client, target, method, params)
+        if response is None:
             created += 1
             lines.append(f"CREATE  {label}")
             continue

@@ -326,7 +326,7 @@ def plan_digest(payload):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", schedule_parents=None):
+def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", schedule_parents=None, restore=False):
     """Reject unreviewed datasets and embedded permissions in any bundle asset."""
     inventory = []
     dataset_entries = set()
@@ -350,7 +350,7 @@ def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", sche
             sharing = asset.get("linkSharingConfiguration", {})
             if not isinstance(sharing, dict):
                 raise MigrationError(f"{name} has invalid linkSharingConfiguration")
-            if asset.get("permissions") or sharing.get("permissions"):
+            if not restore and (asset.get("permissions") or sharing.get("permissions")):
                 raise MigrationError(f"{name} includes source permissions; re-export without permissions")
             if schedule_parents is not None and name.partition("/")[0].lower() == "refreshschedule":
                 parent = asset.get("dataSetId")
@@ -591,7 +591,7 @@ def load_plan(path):
     required = {"schema_version", "created_at", "source", "target", "bundle_sha256",
                 "override_parameters", "expected_bindings"}
     optional = {"override_permissions", "staging_bucket", "nonce", "planned_assets", "approval", "refresh_schedule_datasets",
-                "athena_tables", *ATHENA_SETTINGS}
+                "athena_tables", "restore", *ATHENA_SETTINGS}
     extra = payload.keys() - required - optional
     if extra:
         raise MigrationError(f"plan contains unknown fields {sorted(extra)} from a different version; "
