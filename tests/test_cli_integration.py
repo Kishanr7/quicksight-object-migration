@@ -425,6 +425,31 @@ class WireTests(unittest.TestCase):
         self.plan_bundle()
         self.sign()
 
+    def test_unsigned_plan_with_refresh_schedule_previews_and_applies(self):
+        self.settings["approval"] = "none"
+        self.settings["prefix"] = "qa-"
+        assets = fixture_assets()
+        assets["refreshSchedule/nightly"] = {"dataSetId": "base"}
+        self.prepare(assets=assets)
+        self.bundle.write_bytes(self.server.bundle)
+
+        lines = self.plan_bundle(offline=False).stdout.splitlines()
+        self.assertTrue(lines[0].startswith("Plan "))
+        self.assertEqual(lines[1], "Approval: none (unsigned apply allowed with the reviewed plan ID)")
+        schedule = "CREATE  refreshSchedule/qa-base/qa-nightly"
+        self.assertIn(schedule, lines)
+        self.assertIn("5 create, 0 replace, 0 unknown", lines[-1])
+        self.assertIn(schedule, self.run_cli("diff", "--plan", self.plan).stdout)
+
+        plan = json.loads(self.plan.read_text())
+        self.assertEqual(plan["refresh_schedule_datasets"], {"refreshSchedule/nightly.json": "base"})
+        result = self.run_cli("apply", "--plan", self.plan, "--bundle", self.bundle,
+                              "--unsigned-plan-id", plan["plan_id"])
+        self.assertIn("without signed approval", result.stderr)
+        self.assertIn("Verified 1 S3 manifest binding", result.stdout)
+        self.assertEqual(len(self.server.calls("import")), 1)
+        self.assertFalse(self.server.calls("kms-verify"))
+
     def test_online_plan_and_diff_preview_prefixed_assets(self):
         self.settings["prefix"] = "qa-"
         role = f"arn:aws:iam::{TARGET}:role/reader"

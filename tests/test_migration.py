@@ -533,6 +533,15 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(MigrationError, "future_option.*different version.*regenerate the plan"):
             load_plan(self.plan_path)
 
+    def test_plan_from_before_schedule_metadata_loads(self):
+        plan = self.plan()
+        plan["planned_assets"].append("refreshSchedule/nightly.json")
+        self.assertNotIn("refresh_schedule_datasets", plan)
+        plan.pop("plan_id")
+        plan["plan_id"] = plan_digest(plan)
+        self.plan_path.write_text(json.dumps(plan))
+        self.assertEqual(load_plan(self.plan_path), plan)
+
     def test_legacy_plan_requires_signature(self):
         plan = self.plan()
         self.assertEqual(plan.pop("approval"), "signed")

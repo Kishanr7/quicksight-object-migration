@@ -51,7 +51,7 @@ A read-back mismatch fails apply and leaves
 the job ID in the output. A successful AWS import with a read-back mismatch
 requires a corrective import. Verify is a read-only recheck.
 
-## Preview destination changes
+### Preview destination changes
 
 Run `qs-migrate diff --plan prod.plan.json` to check every planned destination
 ID using the target profile. The preview applies the configured prefix and
@@ -60,10 +60,8 @@ S3 manifest and role values. An unspecified planned role means the import
 supplies no explicit role override. The counts describe the target at the time
 of the check. Rerun diff just before approval if the target may have changed.
 
-Plan needs no AWS access. It saves the plan, prints its summary, then attempts
-a read-only preview with target credentials. A preview failure prints a warning
-and planning still succeeds. Use `plan --offline` to skip credential lookup and
-all AWS calls.
+The automatic preview runs after the plan summary. A preview failure prints a
+warning and the saved plan remains usable.
 
 Standalone `diff` requires target STS and Describe access. Only a resource-not-found
 response counts as CREATE. Credential, identity and service errors fail the command.
