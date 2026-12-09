@@ -32,6 +32,9 @@ APPROVER = "777788889999"
 STAGING_BUCKET = "destination-staging"
 QA_APPROVAL_KEY = TRUSTED_KEY[:-1] + "9"
 VIEWER_ACTIONS = ["quicksight:DescribeDashboard", "quicksight:ListDashboardVersions", "quicksight:QueryDashboard"]
+ANALYSIS_AUTHOR_ACTIONS = ["quicksight:" + action for action in (
+    "DescribeAnalysis", "QueryAnalysis", "UpdateAnalysis", "DeleteAnalysis", "RestoreAnalysis",
+    "DescribeAnalysisPermissions", "UpdateAnalysisPermissions")]
 SANDBOX_RESOURCES = {
     "analyses": ("Analyses", "Analysis", "analysis", {"operations"}),
     "themes": ("Themes", "Theme", "theme", {"brand"}),
@@ -91,6 +94,7 @@ class Sandbox(ThreadingHTTPServer):
         self.source_account = SOURCE
         self.permission_drift = False
         self.restored_dashboard_grants = {}
+        self.analysis_grants = []
         self.throttled_reads = 0
         self.deploy_prefixes = {TARGET_KEY: ""}
         self.approval_keys = {TRUSTED_KEY: TARGET_KEY}
@@ -293,6 +297,10 @@ class Handler(BaseHTTPRequestHandler):
                     {"Principal": principal, "Actions": grant["Actions"]}
                     for principal in grant.get("Principals", [])
                 ]}
+        if resource == "analyses" and (not job or "OverridePermissions" not in job):
+            result["Permissions"] = self.server.analysis_grants
+        if resource == "analyses" and self.server.drift == "analysis-grants":
+            result["Permissions"] = []
         if resource == "dashboards":
             result.update(self.server.restored_dashboard_grants)
         if self.server.permission_drift and resource == "dashboards":
@@ -361,6 +369,8 @@ class Handler(BaseHTTPRequestHandler):
         if resource not in SANDBOX_RESOURCES:
             return self.error("ResourceNotFoundException", 404)
         if not self.server.imports and (resource, asset_id) in self.server.preexisting:
+            if suffix == "permissions":
+                return self.read_permissions(resource, asset_id, {})
             return self.respond(self.server.preexisting[resource, asset_id])
         for job in reversed(self.server.imports.values()):
             latest = job["OverrideParameters"]
@@ -377,6 +387,10 @@ class Handler(BaseHTTPRequestHandler):
         if resource == "analyses":
             source = {"Arn": arn("analysis", asset_id, TARGET), "Status": "UPDATE_SUCCESSFUL",
                       "DataSetArns": [arn("dataset", prefix + "sales", TARGET)]}
+            if self.server.backup_bundle:
+                source["ThemeArn"] = arn("theme", "brand" if self.server.drift != "analysis-theme" else "other", TARGET)
+            if self.server.drift == "analysis-dataset":
+                source["DataSetArns"] = [arn("dataset", prefix + "base", TARGET)]
             if self.server.drift == "analysis-errors":
                 source["Errors"] = [{"Type": "DATA_SET_NOT_FOUND", "Message": "missing dataset"}]
             return self.respond({"Analysis": source})
@@ -594,7 +608,7 @@ class WireTests(unittest.TestCase):
         del self.settings["dashboard_ids"]
         self.settings["analysis_ids"] = ["operations"]
         self.settings["override_permissions"] = {"Analyses": [{"AnalysisIds": ["operations"], "Permissions": {
-            "Principals": [arn("group", "default/authors", TARGET)], "Actions": ["quicksight:DescribeAnalysis"]}}]}
+            "Principals": [arn("group", "default/authors", TARGET)], "Actions": ANALYSIS_AUTHOR_ACTIONS}}]}
         assets = fixture_assets()
         definition = assets.pop("dashboard/operations")["definition"]
         assets["analysis/operations"] = {"analysisId": "operations", "definition": definition}
@@ -612,25 +626,47 @@ class WireTests(unittest.TestCase):
         self.assertIn("theme/brand.json", plan["planned_assets"])
         self.sign()
 
-        self.server.preexisting = {("analyses", "operations"): {"Analysis": {"Arn": arn("analysis", "operations", TARGET)}},
+        self.server.preexisting = {("analyses", "operations"): {"Analysis": {"Arn": arn("analysis", "operations", TARGET),
+                                   "ThemeArn": arn("theme", "brand", TARGET), "DataSetArns": [arn("dataset", "sales", TARGET)], "LastUpdatedTime": 10}},
                                    ("themes", "brand"): {"Theme": {"Arn": arn("theme", "brand", TARGET)}}}
         preview = self.run_cli("diff", "--plan", self.plan).stdout
         self.assertIn("REPLACE analysis/operations", preview)
         self.assertIn("REPLACE theme/brand", preview)
+        original_author = arn("group", "default/original-authors", TARGET)
+        archived_grants = [{"principal": original_author, "actions": ANALYSIS_AUTHOR_ACTIONS}]
         buffer = io.BytesIO()
         with ZipFile(buffer, "w") as archive:
-            archive.writestr("analysis/operations.json", json.dumps({"analysisId": "operations", "definition":
+            archive.writestr("analysis/operations.json", json.dumps({"analysisId": "operations", "permissions": archived_grants, "themeArn": arn("theme", "brand", TARGET), "definition":
                              fixture_assets(TARGET)["dashboard/operations"]["definition"]}))
             archive.writestr("theme/brand.json", json.dumps(assets["theme/brand"]))
         self.server.backup_bundle = buffer.getvalue()
         snapshots = self.root / "snapshots"
+        live_analysis = self.server.preexisting["analyses", "operations"]["Analysis"]
+        live_analysis["TopicArns"] = [arn("topic", "unarchived", TARGET)]
+        self.apply("--backup", snapshots, fail="theme or topics differ from backup")
+        del live_analysis["TopicArns"]
+        self.apply("--backup", snapshots, fail="missing restored grant")
+        self.assertFalse(self.server.calls("import"))
+        self.assertFalse(list(snapshots.glob("*.qs")))
+        self.server.analysis_grants = [{"Principal": original_author, "Actions": ANALYSIS_AUTHOR_ACTIONS}]
+        self.server.import_error = ("AccessDeniedException", 403)
+        self.apply("--backup", snapshots, fail="AccessDeniedException")
+        self.server.import_error = None
+        analysis = self.server.preexisting["analyses", "operations"]["Analysis"]
+        analysis["LastUpdatedTime"] = 11
+        imports = len(self.server.calls("import"))
+        self.apply("--backup", snapshots, fail="target analysis differs from its backup")
+        self.assertEqual(len(self.server.calls("import")), imports)
+        analysis["LastUpdatedTime"] = 10
         self.assertIn("Verified 1 S3 manifest binding", self.apply("--backup", snapshots).stdout)
-        backup, = self.server.calls("backup-export")
+        backup = self.server.calls("backup-export")[-1]
         self.assertEqual(set(backup["ResourceArns"]), {arn("analysis", "operations", TARGET), arn("theme", "brand", TARGET)})
         self.assertTrue(self.server.calls("analyses-permissions"))
         self.assertFalse(self.server.calls("dashboards"))
         self.server.drift = "analysis-errors"
         self.run_cli("verify", "--plan", self.plan, fail="analysis is not healthy")
+        self.server.drift = "analysis-grants"
+        self.run_cli("verify", "--plan", self.plan, fail="missing")
         self.server.drift = None
 
         self.bundle, = snapshots.glob("*.qs")
@@ -642,6 +678,10 @@ class WireTests(unittest.TestCase):
         self.assertIn("Verified 2 restored asset(s)", self.apply().stdout)
         self.server.drift = "analysis-errors"
         self.run_cli("verify", "--plan", self.plan, fail="restored analysis is unhealthy")
+        self.server.drift = "analysis-theme"
+        self.run_cli("verify", "--plan", self.plan, fail="theme or topics differ")
+        self.server.drift = "analysis-grants"
+        self.run_cli("verify", "--plan", self.plan, "--allow-extra-grants", fail="missing restored grant")
 
     def test_analysis_and_dashboard_can_share_id_and_prefixed_dataset(self):
         self.settings.update(analysis_ids=["operations"], prefix="prod-")
@@ -659,6 +699,8 @@ class WireTests(unittest.TestCase):
         self.assertEqual(self.server.calls("data-sets"), ["prod-sales", "prod-base"])
         self.assertEqual(self.server.calls("analyses"), ["prod-operations"])
         self.assertEqual(self.server.calls("dashboards"), ["prod-operations"])
+        self.server.drift = "analysis-dataset"
+        self.run_cli("verify", "--plan", self.plan, fail="analysis prod-operations: unexpected binding")
 
     def test_backup_exports_replacements_before_import_and_signed_restore(self):
         directory = self.prepare_partial_backup()

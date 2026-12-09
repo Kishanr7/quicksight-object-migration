@@ -13,6 +13,10 @@ from .preflight import check_bundle, load_bundle, open_bundle, promotion_roots, 
 
 BODY_LIMIT = 20 * 1024 * 1024
 STAGED_LIMIT = 1024 * 1024 * 1024
+ANALYSIS_RESOURCE_ACTIONS = {"quicksight:" + action for action in (
+    "DescribeAnalysis", "QueryAnalysis", "UpdateAnalysis", "DeleteAnalysis", "RestoreAnalysis",
+    "DescribeAnalysisPermissions", "UpdateAnalysisPermissions",
+)}
 PERMISSION_ASSETS = {
     "Analyses": ("analysis", "Analysis", "describe_analysis_permissions"),
     "Dashboards": ("dashboard", "Dashboard", "describe_dashboard_permissions"),
@@ -389,6 +393,8 @@ def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", sche
                 raise MigrationError(
                     f"bundle contains a nested file {name}; expected QuickSight JSON files named <type>/<id>.json"
                 )
+            if name.lower().startswith("analysis/") and not name.startswith("analysis/"):
+                raise MigrationError(f"{name}: expected analysis/<id>.json")
             if name.startswith("dataset/"):
                 dataset_entries.add(name.removeprefix("dataset/").removesuffix(".json"))
             with archive.open(member) as stream:
@@ -425,7 +431,7 @@ def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", sche
     return sorted(inventory)
 
 
-def permission_grants(value, target):
+def permission_grants(value, target, *, kind=None):
     entry = object_fields(value, "permissions", ("Principals", "Actions"))
     principals, actions = entry["Principals"], entry["Actions"]
     if not isinstance(principals, list) or not 1 <= len(principals) <= 64:
@@ -435,6 +441,8 @@ def permission_grants(value, target):
         for action in actions
     ):
         raise MigrationError("Permissions.Actions must contain 1 to 20 explicit QuickSight actions")
+    if kind == "analysis" and set(actions) - ANALYSIS_RESOURCE_ACTIONS:
+        raise MigrationError("analysis permission rule contains actions that cannot be granted on an analysis")
     for principal in principals:
         parts = principal.split(":", 5) if isinstance(principal, str) else []
         if (len(parts) != 6 or parts[0] != "arn"
@@ -480,7 +488,7 @@ def permission_rules(plan, target):
                 raise MigrationError(f"{id_field} must target bundled assets using destination IDs, including any prefix")
             expected = {}
             if "Permissions" in entry:
-                expected["Permissions"] = permission_grants(entry["Permissions"], target)
+                expected["Permissions"] = permission_grants(entry["Permissions"], target, kind=kind)
             if "LinkSharingConfiguration" in entry:
                 link = object_fields(entry["LinkSharingConfiguration"], "LinkSharingConfiguration", (), ("Permissions",))
                 expected["LinkSharingConfiguration"] = (
@@ -654,6 +662,8 @@ def build_plan(bundle, config):
         "expected_bindings": expected,
         "planned_assets": inventory,
     }
+    if assets["analysis"]:
+        payload["analysis_ids"] = sorted(prefix + key for key in assets["analysis"])
     if sql_types:
         if any(path.split("/")[0].lower() == "vpcconnection" for path in inventory):
             raise MigrationError("SQL promotions require existing target VPC connections; remove bundled VPC assets")
@@ -672,6 +682,23 @@ def build_plan(bundle, config):
     return {**payload, "plan_id": plan_digest(payload)}
 
 
+def check_analysis_inventory(plan, inventory):
+    prefix = plan["override_parameters"].get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources", "")
+    ids = sorted(prefix + path[len("analysis/"):-5] for path in inventory if path.startswith("analysis/") and path.endswith(".json"))
+    if "restore" in plan:
+        reviewed = sorted(plan["restore"].get("analysis_datasets", {}))
+    else:
+        reviewed = []
+        for key, bindings in plan["expected_bindings"].items():
+            if key.startswith("analysis/"):
+                if not bindings:
+                    raise MigrationError(f"{key} has no reviewed dataset paths; regenerate the plan")
+                reviewed.append(key.removeprefix("analysis/"))
+        reviewed.sort()
+    if ids != plan.get("analysis_ids", []) or ids != reviewed:
+        raise MigrationError("analysis inventory differs from the reviewed analyses; regenerate the plan")
+
+
 def load_plan(path):
     plan = read_json(path)
     if not isinstance(plan, dict):
@@ -682,13 +709,14 @@ def load_plan(path):
     required = {"schema_version", "created_at", "source", "target", "bundle_sha256",
                 "override_parameters", "expected_bindings"}
     optional = {"override_permissions", "staging_bucket", "nonce", "planned_assets", "approval", "refresh_schedule_datasets",
-                "athena_tables", "sql_tables", "sql_types", "sql_custom_sql", "restore", *ATHENA_SETTINGS}
+                "athena_tables", "sql_tables", "sql_types", "sql_custom_sql", "restore", "analysis_ids", *ATHENA_SETTINGS}
     extra = payload.keys() - required - optional
     if extra:
         raise MigrationError(f"plan contains unknown fields {sorted(extra)} from a different version; "
                              "regenerate the plan with the version used for apply")
     object_fields(payload, "plan", required, optional)
     approval_mode(plan)
+    check_analysis_inventory(plan, plan.get("planned_assets", []))
     if "sql_tables" in plan:
         athena_ids = {entry["DataSourceId"] for entry in plan["override_parameters"].get("DataSources", [])
                       if "AthenaParameters" in entry["DataSourceParameters"]}

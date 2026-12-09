@@ -55,7 +55,7 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
                     or not isinstance(previous["left_in_place"], list)
                     or not all(isinstance(label, str) for label in previous["left_in_place"])):
                 raise ValueError("invalid backup inventory")
-            restore_payload(archive, previous, target, plan)
+            reviewed = restore_payload(archive, previous, target, plan)
             taken = datetime.fromtimestamp(previous["exported_at"], timezone.utc).isoformat()
         except (OSError, ValueError, KeyError, TypeError, OverflowError, BadZipFile) as exc:
             raise MigrationError(f"backup {archive} exists but does not match this plan; "
@@ -64,17 +64,21 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
     if unknown:
         raise MigrationError("; ".join(unknown))
     found, created, versions = {}, [], {}
+    analyses = {}
     for label, method, params, _ in assets:
         response = describe_target(reader, target, method, params)
         if response is None:
             created.append(label)
             continue
         found[label] = asset_arn(response, label, target)
+        if method == "describe_analysis":
+            analyses[label] = response["Analysis"]
         if previous is None and method == "describe_dashboard":
             versions[label] = response["Dashboard"]["Version"]["VersionNumber"]
     if previous is not None:
         if found != previous["exported_assets"] or sorted(created) != sorted(previous["left_in_place"]):
             raise MigrationError("target changed since the backup; use another --backup directory")
+        check_analysis_snapshot(reader, target, analyses, previous, reviewed)
         print(f"Reusing backup {archive} sha256 {previous['bundle_sha256']} (taken {taken})", flush=True)
         return
     if not found:
@@ -92,13 +96,43 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
         if "staging_bucket" in plan:
             metadata["staging_bucket"] = plan["staging_bucket"]
         # Check that this artifact can produce a restore plan before starting the forward import.
-        restore_payload(candidate, metadata, target, {"target": plan["target"]})
+        reviewed = restore_payload(candidate, metadata, target, {"target": plan["target"]})
+        if analyses:
+            metadata["analysis_updated_at"] = {}
+            for label, asset in list(analyses.items()):
+                stamp = asset.get("LastUpdatedTime")
+                if stamp is None:
+                    raise MigrationError(f"{label}: cannot establish last update time for backup")
+                metadata["analysis_updated_at"][label] = stamp.isoformat()
+                analyses[label] = reader.describe_analysis(AwsAccountId=target.account_id,
+                                                           AnalysisId=label.split("/", 1)[1])["Analysis"]
+            check_analysis_snapshot(reader, target, analyses, metadata, reviewed)
         manifest = Path(tmp) / sidecar.name
         with open(manifest, "x", encoding="utf-8", opener=private_opener) as stream:
             json.dump(metadata, stream, indent=2, sort_keys=True)
         os.link(candidate, archive)
         os.link(manifest, sidecar)
     print(f"Backup {archive} sha256 {digest}", flush=True)
+
+
+def check_analysis_snapshot(reader, target, analyses, metadata, reviewed):
+    for label, asset in analyses.items():
+        asset_id = label.split("/", 1)[1]
+        stamp = asset.get("LastUpdatedTime")
+        datasets = {resource_id(arn, "dataset", target) for arn in asset["DataSetArns"]}
+        if (asset_arn({"Analysis": asset}, label, target) != metadata["exported_assets"][label]
+                or stamp is None or stamp.isoformat() != metadata.get("analysis_updated_at", {}).get(label)
+                or sorted(datasets) != reviewed["restore"]["analysis_datasets"][asset_id]):
+            raise MigrationError(f"{label}: target analysis differs from its backup; use another --backup directory")
+        check_analysis_dependencies(asset_id, asset, reviewed["restore"])
+        verify_restore_grants(reader, target, {label: reviewed["restore"]["permissions"][label]}, False)
+
+
+def check_analysis_dependencies(asset_id, analysis, restore):
+    theme = restore.get("analysis_themes", {}).get(asset_id)
+    topics = restore.get("analysis_topics", {}).get(asset_id, [])
+    if analysis.get("ThemeArn") != theme or set(analysis.get("TopicArns", [])) != set(topics):
+        raise MigrationError(f"analysis {asset_id}: theme or topics differ from backup")
 
 
 def backed_up_binding(source_id, source, target=None):
@@ -149,6 +183,19 @@ def restore_payload(bundle, metadata, target, config):
         restore.setdefault(kind + "_datasets", {})[key] = sorted({
             resource_id(arn, "dataset", target) for arn in references(asset, "dataSetArn")
         })
+    for key, analysis in assets["analysis"].items():
+        if analysis.get("themeArn"):
+            if not isinstance(analysis["themeArn"], str):
+                raise MigrationError(f"analysis {key}: invalid themeArn in backup")
+            restore.setdefault("analysis_themes", {})[key] = analysis["themeArn"]
+        topics = analysis.get("topicArns", [])
+        if not isinstance(topics, list) or not all(isinstance(topic, str) for topic in topics):
+            raise MigrationError(f"analysis {key}: invalid topicArns in backup")
+        topic_arns = set(topics) | set(references(analysis, "topicArn"))
+        if topic_arns:
+            for arn in topic_arns:
+                resource_id(arn, "topic", target)
+            restore.setdefault("analysis_topics", {})[key] = sorted(topic_arns)
     tables = {}
     athena = {key for key, source in assets["datasource"].items() if source.get("type") == "ATHENA"}
     sql_types = {k: v["type"] for k, v in assets["datasource"].items() if v.get("type") in SQL_ENGINES}
@@ -162,6 +209,8 @@ def restore_payload(bundle, metadata, target, config):
                "bundle_sha256": metadata["bundle_sha256"], "planned_assets": inventory,
                "override_parameters": {"DataSources": bindings} if bindings else {},
                "expected_bindings": {}, "restore": restore}
+    if assets["analysis"]:
+        payload["analysis_ids"] = sorted(assets["analysis"])
     if sql_types or any(q["data_source"] not in athena for refs in tables.values() for q in refs.values()):
         payload["sql_tables"] = tables
     if sql_types:
@@ -282,6 +331,8 @@ def verify_restore(client, target, plan, refresh_inputs, *, allow_extra_grants=F
         elif method in ("describe_dashboard", "describe_analysis"):
             kind = label.split("/", 1)[0]
             version = response["Analysis"] if kind == "analysis" else response["Dashboard"]["Version"]
+            if kind == "analysis":
+                check_analysis_dependencies(params["AnalysisId"], version, restore)
             datasets = sorted({resource_id(arn, "dataset", target) for arn in version["DataSetArns"]})
             if (datasets != restore[kind + "_datasets"][params[kind.title() + "Id"]] or version.get("Errors")
                     or version.get("Status") not in {"CREATION_SUCCESSFUL", "UPDATE_SUCCESSFUL"}):

@@ -36,7 +36,7 @@ PROBE_ACTIONS = {"DescribeAccountSettings", "DescribeNamespace", "ListDataSource
 DATASET_READS = ("DescribeDataSetRefreshProperties", "ListRefreshSchedules")
 BUNDLE_UPDATES = {"dashboard": ("UpdateDashboardLinks", "UpdateDashboardPublishedVersion"),
                   "dataset": ("PutDataSetRefreshProperties", "DeleteDataSetRefreshProperties")}
-QS_ACTIONS = PROBE_ACTIONS | set(DATASET_READS) | {action for actions in BUNDLE_UPDATES.values() for action in actions} | {"CreateIngestion", "DescribeIngestion", "ListIngestions", "PassDataSet", "PassDataSource"}
+QS_ACTIONS = PROBE_ACTIONS | set(DATASET_READS) | {action for actions in BUNDLE_UPDATES.values() for action in actions} | {"CreateIngestion", "DescribeIngestion", "ListIngestions", "PassDataSet", "PassDataSource", "PassTopic"}
 QS_ACTIONS.update(a for actions in JOB_ACTIONS.values() for a in actions)
 QS_ACTIONS.update(verb + name for name in ASSETS.values() for verb in ("Describe", "Create", "Update", "Delete"))
 QS_ACTIONS.update(verb + ASSETS[kind] + "Permissions" for kind in GRANTS for verb in ("Describe", "Update"))
@@ -147,6 +147,8 @@ def requirements(step, config, plan, env, partition, key):
                     qs("Create" + name, resource)
                 qs("Update" + name, arn)
                 qs("Delete" + name, arn)
+                if kind == "topic" and assets.get("analysis"):
+                    qs("PassTopic", arn)
                 if kind in ("dataset", "datasource"):
                     qs("Pass" + name, arn)
                 if kind in ("dataset", "topic"):
@@ -174,6 +176,11 @@ def requirements(step, config, plan, env, partition, key):
                     qs(action, base + "datasource/" + source_id)
             for parent in parents:
                 qs("PassDataSet", base + "dataset/" + parent)
+        for theme in restored.get("analysis_themes", {}).values():
+            qs("DescribeTheme", theme)
+        for topics in restored.get("analysis_topics", {}).values():
+            for topic in topics:
+                qs("PassTopic", topic)
         for field in ("dashboard_datasets", "analysis_datasets"):
             for datasets in restored.get(field, {}).values():
                 for dataset in datasets:
@@ -203,7 +210,7 @@ def requirements(step, config, plan, env, partition, key):
                     if not isinstance(scope, dict):
                         raise MigrationError(f"invalid permission rule for {group}")
                     if "Permissions" in scope:
-                        principals.update(p for p, _ in permission_grants(scope["Permissions"], env))
+                        principals.update(p for p, _ in permission_grants(scope["Permissions"], env, kind=kind))
         for scopes in settings.get("restore", {}).get("permissions", {}).values():
             for grants in scopes.values():
                 principals.update(g["principal"] for g in grants)

@@ -20,7 +20,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from .sql import connection_comparisons, require_sql_readback
 from .refresh import refresh_datasets
-from .preflight import load_bundle
+from .preflight import load_bundle, references
 
 from .approval import (
     MAX_APPROVAL_AGE, approval_claims, check_approval_window, key_region, sign_approval,
@@ -28,7 +28,7 @@ from .approval import (
 )
 from .model import (
     BODY_LIMIT, STAGED_LIMIT, PERMISSION_ASSETS, Environment, ExtraRestoreGrants, MigrationError, approval_mode, bundle_digest, dataset_links,
-    inspect_bundle_inventory, permission_rules, plan_digest, resource_id, walk_paths,
+    check_analysis_inventory, inspect_bundle_inventory, permission_rules, plan_digest, resource_id, walk_paths,
     SOURCE_PARAMETERS, sql_queries, planned_source_type, query_comparisons, source_destination,
 )
 
@@ -233,12 +233,23 @@ def check_plan_bundle(bundle, plan, now):
     same_environment = Environment.parse(plan["source"], "source").key() == Environment.parse(
         plan["target"], "target"
     ).key()
-    inspect_bundle_inventory(bundle, {
+    inventory = inspect_bundle_inventory(bundle, {
         dataset_id.removeprefix(prefix)
         for bindings in plan["expected_bindings"].values()
         for binding in bindings
         for dataset_id in binding["path"][:-1]
     }, local_prefix=prefix if same_environment else "")
+    check_analysis_inventory(plan, inventory)
+
+    if plan.get("analysis_ids"):
+        assets = load_bundle(bundle)
+        source = Environment.parse(plan["source"], "source")
+        for asset_id, analysis in assets["analysis"].items():
+            roots = [resource_id(arn, "dataset", source) for arn in references(analysis, "dataSetArn")]
+            paths = walk_paths(roots, lambda dataset: dataset_links(assets["dataset"][dataset], source))
+            expected = plan["expected_bindings"]["analysis/" + prefix + asset_id]
+            if {tuple(prefix + node for node in path) for path in paths} != {tuple(b["path"]) for b in expected}:
+                raise MigrationError(f"analysis {asset_id}: reviewed dataset paths differ from the bundle")
 
 
 def sign_plan(bundle, plan, key_arn, profile, validity):

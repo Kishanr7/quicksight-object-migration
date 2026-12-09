@@ -124,6 +124,19 @@ Use the same export, plan, sign, apply and verify commands. The plan lists bundl
 
 Add `quicksight:DescribeAnalysis` for the source export and target readback. Target import and rollback can require `quicksight:CreateAnalysis`, `quicksight:UpdateAnalysis` and `quicksight:DeleteAnalysis`. Grant `quicksight:DescribeAnalysisPermissions` for grant checks and backups, and `quicksight:UpdateAnalysisPermissions` for sharing overrides or restores. Include the corresponding theme permissions when a custom theme is bundled. The backup and restore workflow covers existing analyses and themes. [AWS asset bundle permissions](https://docs.aws.amazon.com/quicksight/latest/developerguide/assetbundle-permissions.html)
 
+For an author who should have full control of the analysis, AWS documents this resource grant. It permits editing, deletion and sharing. Replace the group and target analysis ID before including it in `override_permissions`. AWS validates the action combination during import. [AWS analysis permission example](https://docs.aws.amazon.com/quicksight/latest/developerguide/update-analysis-permissions.html)
+
+```json
+{"Analyses": [{"AnalysisIds": ["operations-authoring"], "Permissions": {
+  "Principals": ["arn:aws:quicksight:us-east-1:444455556666:group/default/authors"],
+  "Actions": ["quicksight:DescribeAnalysis", "quicksight:QueryAnalysis", "quicksight:UpdateAnalysis",
+             "quicksight:DeleteAnalysis", "quicksight:RestoreAnalysis",
+             "quicksight:DescribeAnalysisPermissions", "quicksight:UpdateAnalysisPermissions"]
+}}]}
+```
+
+Plans containing analyses record their target IDs so older runners reject them before import. Regenerate analysis plans made with an earlier PR build. Dashboard-only plans keep their existing format. Before an import with backup, the runner compares each exported analysis's dataset references, topic references, explicit theme and direct grants with the target. For an analysis using a topic, the import role can also need `quicksight:PassTopic` on that topic. When reusing a snapshot, it also checks the analysis's last update time. If an author has edited the analysis, take a fresh backup in a new directory.
+
 ## Athena workgroups
 
 Create the target Athena SQL workgroup and make the catalog, database, tables,
