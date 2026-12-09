@@ -1,19 +1,30 @@
 """Read-only migration permission diagnostics. Keep action-to-resource mappings here."""
 import hashlib
 import json
+import os
 from collections import defaultdict
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .approval import key_region
-from .aws import https_client
-from .model import Environment, MigrationError, PERMISSION_ASSETS, approval_mode, permission_grants
+from .approval import ALGORITHM, key_region
+from .aws import check_unsigned_runner, https_client
+from .model import Environment, MigrationError, PERMISSION_ASSETS, approval_mode, permission_grants, permission_rules
 
 STEPS = ("export", "plan", "sign", "apply", "verify", "refresh", "backup", "restore")
 LIMITS = ("OK means likely allowed. This check cannot establish effective access under SCPs, "
           "QuickSight asset resource policies, or session policies. IAM simulation can reflect "
           "some SCP decisions; it does not independently verify these policies.")
+# This is the only dynamic dispatch of live diagnostics. Simulation uses a separate,
+# fixed IAM method. In particular, none of the simulated action names are dispatched.
+LIVE_READS = {
+    "sts": {"get_caller_identity"}, "iam": {"get_role"},
+    "quicksight": {"describe_account_settings", "describe_namespace", "list_data_sources",
+                   "describe_user", "describe_group", "describe_data_set"},
+    "s3": {"head_bucket", "get_bucket_encryption"},
+    "kms": {"describe_key", "get_public_key"},
+    "secretsmanager": {"describe_secret"},
+}
 # Asset bundle import may create, replace or roll back each of these asset types.
 ASSETS = {"dashboard": "Dashboard", "analysis": "Analysis", "datasource": "DataSource",
           "dataset": "DataSet", "folder": "Folder", "refreshschedule": "RefreshSchedule",
@@ -48,7 +59,7 @@ def inventory(config, plan, source):
             asset_id = prefix + filename[:-5]
             if kind == "refreshschedule":
                 parent = plan.get("refresh_schedule_datasets", {}).get(entry)
-                if not parent:
+                if not parent or ("restore" not in plan and f"dataset/{parent}.json" not in plan["planned_assets"]):
                     unknown.append(entry)
                     continue
                 asset_id = f"{prefix}{parent}/refresh-schedule/{asset_id}"
@@ -68,7 +79,18 @@ def inventory(config, plan, source):
         assets["dashboard"].update(prefix + key for key in config["dashboard_ids"])
         assets["datasource"].update(prefix + key for key in config["bindings"])
         assets["dataset"].add(prefix + "*")
+        unknown.append("dependency inventory unavailable; supply --plan")
     return assets, unknown
+
+
+def uses_signature(settings, env, key):
+    if key or approval_mode(settings) == "signed":
+        return True
+    try:
+        check_unsigned_runner(env.account_id)
+    except MigrationError:
+        return True
+    return False
 
 
 def requirements(step, config, plan, env, partition, key):
@@ -83,12 +105,16 @@ def requirements(step, config, plan, env, partition, key):
     verify = deploy or step in ("verify", "refresh")
     settings = plan if plan else config
 
+    future_restore = step == "restore" and "restore" not in settings
+    if future_restore:
+        unknown.append("replacement assets and backup bindings are provisional; supply a restore plan")
+
     def qs(action, resource):
         pairs.add(("quicksight:" + action, resource))
 
     if source or step == "backup" or deploy:
         job = "import" if deploy else "export"
-        identifier = "qsm-" + (plan["plan_id"] if plan else "*") if deploy else "qsm-export-*"
+        identifier = "qsm-" + (plan["plan_id"] if plan and not future_restore else "*") if deploy else "qsm-export-*"
         for action in JOB_ACTIONS[job]:
             qs(action, base + f"asset-bundle-{job}-job/{identifier}")
 
@@ -149,6 +175,8 @@ def requirements(step, config, plan, env, partition, key):
                 qs("PassDataSet", base + "dataset/" + dataset)
 
     if verify:
+        if plan and "override_permissions" in plan:
+            permission_rules(plan, env)
         for group, entries in settings.get("override_permissions", {}).items():
             if group not in PERMISSION_ASSETS or not isinstance(entries, list):
                 raise MigrationError(f"invalid override_permissions group: {group}")
@@ -179,7 +207,10 @@ def requirements(step, config, plan, env, partition, key):
         if plan:
             bindings = []
             for entry in plan["override_parameters"].get("DataSources", []):
-                params = next(iter(entry["DataSourceParameters"].values()))
+                params_by_type = entry.get("DataSourceParameters", {})
+                if len(params_by_type) != 1:
+                    raise MigrationError("invalid data source parameters in plan; regenerate the plan")
+                params = next(iter(params_by_type.values()))
                 bindings.append((entry.get("Credentials", {}).get("SecretArn"), params.get("RoleArn"),
                                  entry.get("VpcConnectionProperties", {}).get("VpcConnectionArn")))
         else:
@@ -191,19 +222,26 @@ def requirements(step, config, plan, env, partition, key):
                 pairs.add(("iam:PassRole", role))
             if vpc:
                 qs("DescribeVPCConnection", vpc)
+        if assets.get("vpcconnection"):
+            # The plan inventories bundled VPC connections but does not record their execution roles.
+            pairs.add(("iam:PassRole", None))
         if settings.get("staging_bucket"):
-            obj = f"arn:{partition}:s3:::{settings['staging_bucket']}/qs-migrate/{plan['bundle_sha256'] if plan else '*'}.qs"
+            obj = f"arn:{partition}:s3:::{settings['staging_bucket']}/qs-migrate/{plan['bundle_sha256'] if plan and not future_restore else '*'}.qs"
             pairs.update((action, obj) for action in ("s3:PutObject", "s3:GetObject", "s3:DeleteObject"))
 
-    if step == "sign" or (deploy and approval_mode(settings) == "signed"):
+    if step == "sign" or (deploy and uses_signature(settings, env, key)):
         pairs.add(("kms:Sign" if step == "sign" else "kms:Verify", key))
     return pairs, principals, unknown if step != "sign" else []
 
 
 def error_result(exc):
     code = exc.response["Error"]["Code"] if isinstance(exc, ClientError) else type(exc).__name__
-    denied = code in {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "Forbidden", "403", "UnrecognizedClientException"}
+    denied = code in {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "Forbidden", "403"}
     return ("DENIED" if denied else "UNKNOWN", code)
+
+
+def managed_alias(identifier):
+    return identifier.rsplit(":", 1)[-1].startswith("alias/aws/")
 
 
 class Runner:
@@ -223,6 +261,10 @@ class Runner:
         return self.clients[key]
 
     def probe(self, service, method, params, region=None):
+        if method not in LIVE_READS.get(service, ()):
+            raise MigrationError(f"doctor blocked unsupported live operation {service}.{method}")
+        if service == "kms" and method == "describe_key" and managed_alias(params.get("KeyId", "")):
+            raise MigrationError("doctor blocked KMS lookup of a predefined AWS alias")
         key = (service, method, region, tuple(sorted(params.items())))
         if key not in self.probes:
             try:
@@ -257,16 +299,24 @@ class Runner:
             if pass_role:
                 request["ContextEntries"] = [{"ContextKeyName": "iam:PassedToService", "ContextKeyType": "string",
                                               "ContextKeyValues": ["quicksight.amazonaws.com"]}]
+            requested = {a.lower() for a in actions}
             try:
                 while True:
                     page = self.client("iam").simulate_principal_policy(**request)
                     for row in page["EvaluationResults"]:
+                        if row.get("EvalResourceName") != resource or row["EvalActionName"].lower() not in requested:
+                            continue
                         decision = row["EvalDecision"]
                         missing = row.get("MissingContextValues") or any(
                             r.get("MissingContextValues") for r in row.get("ResourceSpecificResults", []))
                         status = {"allowed": "OK", "explicitDeny": "DENIED", "implicitDeny": "DENIED"}.get(decision, "UNKNOWN")
+                        if decision == "implicitDeny" and resource != "*" and "*" in resource:
+                            status, decision = "UNKNOWN", "implicitDeny on a pattern; exact resource may be allowed"
                         if missing and decision != "explicitDeny":
                             status, decision = "UNKNOWN", "missing policy context"
+                        if (status == "OK" and resource.startswith("arn:") and resource.split(":", 5)[4]
+                                not in ("", self.env.account_id)):
+                            status, decision = "UNKNOWN", "cross-account access requires a resource policy"
                         self.decisions[(row["EvalActionName"].lower(), resource)] = (status, decision)
                     if not page.get("IsTruncated"):
                         break
@@ -280,22 +330,91 @@ class Runner:
                         self.decisions[(action.lower(), resource)] = ("UNKNOWN", "simulation unavailable: " + reason)
 
 
+def check_refresh_modes(pairs, env, probe, record):
+    ingestion_arns = {r.split("/ingestion/", 1)[0] for action, r in pairs
+                      if action == "quicksight:CreateIngestion"}
+    direct = set()
+    for dataset in sorted(ingestion_arns):
+        status, response = probe("quicksight:DescribeDataSet", dataset, "quicksight", "describe_data_set",
+                                 {"AwsAccountId": env.account_id, "DataSetId": dataset.rsplit("/", 1)[1]})
+        mode = response.get("DataSet", {}).get("ImportMode")
+        if mode == "DIRECT_QUERY":
+            direct.add(dataset)
+        elif mode != "SPICE":
+            record("quicksight:CreateIngestion", dataset, "UNKNOWN", "target SPICE mode is unresolved")
+        if status == "OK":
+            pairs.discard(("quicksight:DescribeDataSet", dataset))
+    pairs.difference_update({(a, r) for a, r in pairs
+                             if a in ("quicksight:CreateIngestion", "quicksight:DescribeIngestion")
+                             and r.split("/ingestion/", 1)[0] in direct})
+    if direct == ingestion_arns:
+        pairs.discard(("quicksight:ListIngestions", "*"))
+
+
+
+def check_encryption(pairs, bucket, env, partition, probe, record):
+    def encryption_key(identifier, resource, actions, region):
+        if identifier and ":key/" in identifier and identifier.startswith("arn:"):
+            key_arn = identifier
+        elif identifier and not managed_alias(identifier):
+            key_status, metadata = probe("kms:DescribeKey", identifier, "kms", "describe_key",
+                                         {"KeyId": identifier}, region)
+            key_arn = metadata.get("KeyMetadata", {}).get("Arn") if key_status == "OK" else None
+        else:
+            key_arn = None
+        for action in actions:
+            if key_arn:
+                pairs.add((action, key_arn))
+            else:
+                record(action, resource, "UNKNOWN", "encryption key ARN unresolved")
+
+    for secret in sorted(r for a, r in pairs if a == "secretsmanager:DescribeSecret"):
+        status, response = probe("secretsmanager:DescribeSecret", secret, "secretsmanager", "describe_secret",
+                                 {"SecretId": secret}, secret.split(":")[3])
+        pairs.discard(("secretsmanager:DescribeSecret", secret))
+        if status != "OK" or response.get("KmsKeyId"):
+            encryption_key(response.get("KmsKeyId"), secret, ("kms:Decrypt",), secret.split(":")[3])
+    if bucket:
+        probe("s3:ListBucket", f"arn:{partition}:s3:::{bucket}", "s3", "head_bucket",
+              {"Bucket": bucket, "ExpectedBucketOwner": env.account_id})
+        bucket_arn = f"arn:{partition}:s3:::{bucket}"
+        status, encryption = probe("s3:GetEncryptionConfiguration", bucket_arn, "s3", "get_bucket_encryption",
+                                   {"Bucket": bucket, "ExpectedBucketOwner": env.account_id})
+        rules = encryption.get("ServerSideEncryptionConfiguration", {}).get("Rules", [])
+        defaults = [r.get("ApplyServerSideEncryptionByDefault", {}) for r in rules] or [{}]
+        for default in defaults:
+            if status == "OK" and default.get("SSEAlgorithm") == "AES256":
+                continue
+            kms_id = default.get("KMSMasterKeyID")
+            if default.get("SSEAlgorithm") in ("aws:kms", "aws:kms:dsse") and not kms_id:
+                kms_id = "alias/aws/s3"
+            encryption_key(kms_id, bucket_arn, ("kms:GenerateDataKey", "kms:Decrypt"), env.region)
+
+
 def diagnose(config, plan=None, steps=None, key=None):
     if key:
         key_region(key)
     environments = {name: Environment.parse(config[name], name) for name in ("source", "target")}
-    if plan:
-        for name, env in environments.items():
-            if (Environment.parse(plan[name], name).key() != env.key()
-                    and (name == "target" or "restore" not in plan or (steps and "export" in steps))):
-                raise MigrationError(f"doctor config and plan have different {name} environments")
     settings = plan or config
     if not steps:
-        steps = [s for s in STEPS if not (s == "sign" and approval_mode(settings) == "none")]
+        steps = [s for s in STEPS if not (s == "sign" and not uses_signature(settings, environments["target"], key))]
         if plan and "restore" in plan:
             steps.remove("export")
         if plan and not any(name.startswith("dataset/") for name in plan.get("planned_assets", ["dataset/*"])):
             steps.remove("refresh")
+    if plan:
+        for step in steps:
+            name = "source" if step == "export" else "target"
+            configured = environments[name]
+            planned = Environment.parse(plan[name], "plan " + name)
+            if configured.key() != planned.key():
+                raise MigrationError(f"doctor config and plan have different {name} environments")
+            if step not in ("export", "sign") and (
+                    configured.profile != planned.profile or configured.principal_region != planned.principal_region):
+                raise MigrationError("doctor target profile or identity region differs from the plan; use its target configuration")
+    backup_policy = os.environ.get("QS_MIGRATE_REQUIRE_BACKUP", "0")
+    if any(step in ("apply", "restore") for step in steps) and backup_policy not in ("0", "1"):
+        raise MigrationError("QS_MIGRATE_REQUIRE_BACKUP must be 0 or 1")
     checks, summary, runners = [], {}, {}
     for step in dict.fromkeys(steps):
         def record(action, resource, status, detail):
@@ -320,12 +439,16 @@ def diagnose(config, plan=None, steps=None, key=None):
             continue
 
         def probe(action, resource, service, method, params, region=None):
-            status, detail, _ = runner.probe(service, method, params, region)
-            record(action, resource, status, detail)
+            status, detail, response = runner.probe(service, method, params, region)
+            record(action, resource, status, "diagnostic read: " + detail)
+            return status, response
 
         pairs, principals, unknown = requirements(step, config, plan, env, runner.partition, key)
+        if step in ("apply", "restore") and backup_policy == "1":
+            backup_pairs, _, _ = requirements("backup", config, plan, env, runner.partition, key)
+            pairs.update(backup_pairs)
         for entry in unknown:
-            record("inventory", entry, "UNKNOWN", "unknown asset or unrecorded parent")
+            record("inventory", entry, "UNKNOWN", "resource coverage is incomplete")
         if step != "sign":
             account = {"AwsAccountId": env.account_id}
             probe("quicksight:DescribeAccountSettings", "*", "quicksight", "describe_account_settings", account)
@@ -336,6 +459,9 @@ def diagnose(config, plan=None, steps=None, key=None):
             for principal_arn in principals:
                 parts = principal_arn.split(":", 5)
                 if len(parts) == 6 and parts[2] == "quicksight":
+                    if parts[1] != runner.partition or parts[3:5] != [env.principal_region, env.account_id]:
+                        record("principal lookup", principal_arn, "UNKNOWN", "outside the target identity region or account")
+                        continue
                     segments = parts[5].split("/", 2)
                     if len(segments) >= 2 and segments[0] in {"user", "group", "namespace"}:
                         addresses[principal_arn] = segments
@@ -348,25 +474,40 @@ def diagnose(config, plan=None, steps=None, key=None):
                 if kind in ("user", "group"):
                     probe("quicksight:Describe" + kind.title(), arn, "quicksight", "describe_" + kind,
                           {**account, "Namespace": ns, kind.title() + "Name": "/".join(name)}, env.principal_region)
-        if step in ("apply", "restore") and settings.get("staging_bucket"):
-            bucket = settings["staging_bucket"]
-            probe("s3:ListBucket", f"arn:{runner.partition}:s3:::{bucket}", "s3", "head_bucket",
-                  {"Bucket": bucket, "ExpectedBucketOwner": env.account_id})
-        if any(action.startswith("kms:") for action, _ in pairs):
+        if step == "refresh" and plan:
+            check_refresh_modes(pairs, env, probe, record)
+        if step in ("apply", "restore"):
+            check_encryption(pairs, settings.get("staging_bucket"), env, runner.partition, probe, record)
+        if any(action in {"kms:Sign", "kms:Verify"} for action, _ in pairs):
             for action, method in (("kms:GetPublicKey", "get_public_key"), ("kms:DescribeKey", "describe_key")):
                 if key:
-                    probe(action, key, "kms", method, {"KeyId": key}, key_region(key))
+                    status, response = probe(action, key, "kms", method, {"KeyId": key}, key_region(key))
+                    if method == "describe_key" and status == "OK":
+                        metadata = response.get("KeyMetadata", {})
+                        state, usage = metadata.get("KeyState"), metadata.get("KeyUsage")
+                        algorithms = metadata.get("SigningAlgorithms")
+                        if ((state and state != "Enabled") or (usage and usage != "SIGN_VERIFY")
+                                or (algorithms is not None and ALGORITHM not in algorithms)):
+                            record("kms:DescribeKey", key, "DENIED",
+                                   f"requires enabled SIGN_VERIFY with {ALGORITHM}; AWS returned {state}, {usage}, {algorithms}")
+                        elif not (state and usage and algorithms):
+                            record("kms:DescribeKey", key, "UNKNOWN", "key metadata is incomplete")
                 else:
                     record(action, "(signing key)", "UNKNOWN", "supply --key-arn")
         resolved = {(a, r) for a, r in pairs if r}
         policy = runner.policy_source(principal) if resolved else None
         runner.simulate(policy, resolved)
-        for action, resource in sorted(pairs):
+        for action, resource in sorted(pairs, key=lambda pair: (pair[0], pair[1] or "")):
+            if not resource and action == "iam:PassRole":
+                record(action, "(VPC connection role)", "UNKNOWN", "execution role ARN is absent from the plan")
+                continue
             if not resource:
                 record(action, "(signing key)", "UNKNOWN", "supply --key-arn")
                 continue
             status, detail = runner.decisions.get((action.lower(), resource), (
                 "UNKNOWN", runner.simulation_error or ("unsupported principal for simulation" if not policy else "no simulation result")))
+            if action == "s3:DeleteObject":
+                detail += " (staging cleanup only)"
             record(action, resource, status, detail)
     for step in dict.fromkeys(steps):
         statuses = {row["status"] for row in checks if row["step"] == step}

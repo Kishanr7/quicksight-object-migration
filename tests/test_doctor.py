@@ -1,4 +1,5 @@
 import ast
+import os
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -81,6 +82,20 @@ class DoctorTests(unittest.TestCase):
             stub.assert_no_pending_responses()
         self.assertEqual([runner.decisions[(a.lower(), TRUSTED_KEY)][0] for a in actions], ["OK", "DENIED", "DENIED", "UNKNOWN"])
 
+    def test_simulation_cannot_confirm_cross_account_or_an_unreturned_resource(self):
+        runner = doctor.Runner(ENV)
+        iam = aws_client("iam")
+        external = TRUSTED_KEY.replace(TARGET, "111122223333")
+        with patch.object(runner, "client", return_value=iam), Stubber(iam) as stub:
+            expected = {"PolicySourceArn": USER, "ActionNames": ["kms:Sign", "kms:Verify"], "ResourceArns": [external]}
+            stub.add_response("simulate_principal_policy", {"EvaluationResults": [
+                {"EvalActionName": "kms:Sign", "EvalResourceName": external, "EvalDecision": "allowed"},
+                {"EvalActionName": "kms:Verify", "EvalResourceName": TRUSTED_KEY, "EvalDecision": "allowed"},
+            ]}, expected)
+            runner.simulate(USER, {("kms:Verify", external), ("kms:Sign", external)})
+        self.assertEqual(runner.decisions[("kms:sign", external)][0], "UNKNOWN")
+        self.assertNotIn(("kms:verify", external), runner.decisions)
+
     def test_unavailable_simulation_keeps_full_action_list_and_unknown_exit(self):
         runner = doctor.Runner(ENV)
         iam = aws_client("iam")
@@ -121,6 +136,68 @@ class DoctorTests(unittest.TestCase):
         reads.assert_any_call("s3", "head_bucket", {"Bucket": "reporting-stage", "ExpectedBucketOwner": TARGET}, None)
         reads.assert_any_call("kms", "get_public_key", {"KeyId": key}, "eu-west-1")
         self.assertTrue(any(row["resource"] == group for row in report["checks"]))
+
+    def test_live_probe_rejects_mutations_and_secret_reads_before_client_creation(self):
+        runner = doctor.Runner(ENV)
+        with patch.object(runner, "client") as client:
+            for service, method in (("quicksight", "create_ingestion"), ("s3", "put_object"),
+                                    ("iam", "create_role"), ("kms", "sign"),
+                                    ("secretsmanager", "get_secret_value"), ("s3", "delete_bucket")):
+                with self.subTest(method=method), self.assertRaisesRegex(doctor.MigrationError, "blocked"):
+                    runner.probe(service, method, {})
+            for alias in ("alias/aws/s3", f"arn:aws:kms:{REGION}:{TARGET}:alias/aws/secretsmanager"):
+                with self.assertRaisesRegex(doctor.MigrationError, "predefined AWS alias"):
+                    runner.probe("kms", "describe_key", {"KeyId": alias})
+            client.assert_not_called()
+
+    def test_wrong_plan_profile_is_rejected_before_credential_lookup(self):
+        plan = dict(CONFIG, target={**CONFIG["target"], "profile": "another-runner"})
+        with patch.object(doctor, "Runner") as runner, self.assertRaisesRegex(doctor.MigrationError, "target profile"):
+            doctor.diagnose(CONFIG, plan, steps=["verify"])
+        runner.assert_not_called()
+
+    def test_restore_uses_its_own_job_and_staging_digest(self):
+        plan = dict(CONFIG, approval="none", planned_assets=["dashboard/board.json"],
+                    plan_id="forward", bundle_sha256="forwardhash", staging_bucket="bucket", override_parameters={})
+        pairs, _, unknown = doctor.requirements("restore", CONFIG, plan, ENV, "aws", None)
+        self.assertTrue(unknown)
+        self.assertFalse(any("forward" in r for _, r in pairs))
+        restored = dict(plan, restore={"forward_plan_id": "forward"}, plan_id="restore", bundle_sha256="restorehash")
+        pairs, _, unknown = doctor.requirements("restore", CONFIG, restored, ENV, "aws", None)
+        self.assertFalse(unknown)
+        self.assertIn(("s3:GetObject", "arn:aws:s3:::bucket/qs-migrate/restorehash.qs"), pairs)
+        self.assertIn(("quicksight:StartAssetBundleImportJob", arn("asset-bundle-import-job", "qsm-restore", TARGET)), pairs)
+
+    def test_runner_policies_and_metadata_change_required_permissions(self):
+        secret = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:sales"
+        key = TRUSTED_KEY
+        plan = dict(CONFIG, approval="none", planned_assets=["dataset/sales.json"], plan_id="id",
+                    bundle_sha256="hash", staging_bucket="bucket", override_parameters={"DataSources": [
+                        {"DataSourceId": "db", "DataSourceParameters": {"MySqlParameters": {}},
+                         "Credentials": {"SecretArn": secret}}]})
+        runner = doctor.Runner(ENV)
+        def read(service, method, params, region=None):
+            responses = {"get_caller_identity": {"Account": TARGET, "Arn": USER},
+                         "describe_data_set": {"DataSet": {"ImportMode": "DIRECT_QUERY"}},
+                         "get_bucket_encryption": {"ServerSideEncryptionConfiguration": {"Rules": [
+                             {"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "aws:kms", "KMSMasterKeyID": key}}]}},
+                         "describe_secret": {"KmsKeyId": "alias/db"},
+                         "describe_key": {"KeyMetadata": {"Arn": key, "KeyState": "Disabled"}}}
+            return "OK", "live read", responses.get(method, {})
+        with patch.dict(os.environ, {"QS_MIGRATE_REQUIRE_SIGNED": "1", "QS_MIGRATE_REQUIRE_BACKUP": "1"}), patch.object(
+                doctor, "Runner", return_value=runner), patch.object(runner, "simulate"), patch.object(runner, "probe", side_effect=read):
+            report = doctor.diagnose(CONFIG, plan, steps=["apply", "refresh"])
+            signed = doctor.diagnose(CONFIG, plan, steps=["sign"], key=key)
+        self.assertTrue(any(r["status"] == "DENIED" and "Disabled" in r["detail"] for r in signed["checks"]))
+        apply = {(r["action"], r["resource"]) for r in report["checks"] if r["step"] == "apply"}
+        self.assertIn(("kms:Verify", "(signing key)"), apply)
+        self.assertIn(("kms:GenerateDataKey", key), apply)
+        self.assertIn(("kms:Decrypt", key), apply)
+        self.assertIn(("kms:DescribeKey", "alias/db"), apply)
+        self.assertIn(("quicksight:StartAssetBundleExportJob", arn("asset-bundle-export-job", "qsm-export-*", TARGET)), apply)
+        refresh = {r["action"] for r in report["checks"] if r["step"] == "refresh"}
+        self.assertIn("quicksight:DescribeDataSet", refresh)
+        self.assertFalse(any("Ingestion" in a for a in refresh))
 
     def test_assumed_role_with_path(self):
         runner = doctor.Runner(ENV)

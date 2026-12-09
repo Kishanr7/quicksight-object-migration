@@ -755,10 +755,13 @@ class WireTests(unittest.TestCase):
         self.settings["approval"] = "none"
         self.prepare()
         self.server.doctor_requests = []
-        report = json.loads(self.run_cli("doctor", "--config", self.config, "--json").stdout)
+        result = subprocess.run([self.executable, "doctor", "--config", str(self.config), "--json"],
+                                env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads(result.stdout)
         self.assertEqual(set(report["summary"]), {"export", "plan", "apply", "verify", "refresh", "backup", "restore"})
-        self.assertEqual(set(report["summary"].values()), {"OK"})
-        self.assertEqual(report["exit_code"], 0)
+        self.assertEqual(set(report["summary"].values()), {"UNKNOWN"})
+        self.assertEqual(report["exit_code"], 2)
         self.assertIn("likely allowed", report["notice"])
         self.assertTrue(all(set(row) == {"status", "action", "resource", "step", "detail"} for row in report["checks"]))
         self.assertEqual(set(name for name, _ in self.server.operations), {"identity", "simulate", "doctor-probe"})
@@ -767,6 +770,12 @@ class WireTests(unittest.TestCase):
         self.assertEqual(posts, [("POST", "/")] * (len(self.server.calls("identity")) + len(self.server.calls("simulate"))))
         self.assertTrue(all(path.endswith(("/settings", "/namespaces/default", "/data-sources"))
                             for method, path in self.server.doctor_requests if method == "GET"))
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle()
+        exact = json.loads(self.run_cli("doctor", "--config", self.config, "--plan", self.plan,
+                                        "--step", "apply", "--json").stdout)
+        self.assertEqual(exact["summary"], {"apply": "OK"})
+        self.assertEqual(set(name for name, _ in self.server.operations), {"identity", "simulate", "doctor-probe"})
         for decision, code, status in (("implicitDeny", 1, "DENIED"), ("explicitDeny", 1, "DENIED"),
                                        (None, 2, "UNKNOWN")):
             self.server.simulation_decision = decision
@@ -776,7 +785,7 @@ class WireTests(unittest.TestCase):
             report = json.loads(result.stdout)
             self.assertEqual(report["summary"], {"export": status})
             job = next(r for r in report["checks"] if r["action"] == "quicksight:StartAssetBundleExportJob")
-            self.assertEqual(job["status"], status)
+            self.assertEqual(job["status"], "UNKNOWN" if decision == "implicitDeny" else status)
             self.assertIn(decision or "simulation unavailable", job["detail"])
         self.settings["target"]["profile"] = "test-source"
         self.prepare()
