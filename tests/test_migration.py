@@ -543,7 +543,7 @@ class MigrationTests(unittest.TestCase):
         from quicksight_migration.refresh import refresh_dataset
         dataset = "sales"
         plan_id = "a" * 64
-        ingestion = "qsm-" + hashlib.sha256(f"{plan_id}/{dataset}".encode()).hexdigest()
+        ingestion = "qsm-" + hashlib.sha256(f"{plan_id}/{dataset}/1".encode()).hexdigest()
         request = {"AwsAccountId": TARGET, "DataSetId": dataset, "IngestionId": ingestion}
         client = aws_client("quicksight")
         for error, status in [("ResourceExistsException", 409), ("InternalFailureException", 500)]:
@@ -551,7 +551,8 @@ class MigrationTests(unittest.TestCase):
                 stub.add_client_error("describe_ingestion", "ResourceNotFoundException", expected_params=request)
                 stub.add_client_error("create_ingestion", error, http_status_code=status,
                                       expected_params={**request, "IngestionType": "FULL_REFRESH"})
-                stub.add_client_error("describe_ingestion", "ResourceNotFoundException", expected_params=request)
+                if status == 500:
+                    stub.add_client_error("describe_ingestion", "ResourceNotFoundException", expected_params=request)
                 stub.add_response("describe_ingestion", {"Ingestion": {
                     "Arn": arn("dataset", f"{dataset}/ingestion/{ingestion}", TARGET), "CreatedTime": 1,
                     "IngestionStatus": "COMPLETED", "IngestionId": ingestion,
@@ -560,6 +561,63 @@ class MigrationTests(unittest.TestCase):
                     refresh_dataset(client, client, TARGET, dataset, plan_id, 5, 1)
                 self.assertIn("RowsIngested=unavailable", output.getvalue())
                 stub.assert_no_pending_responses()
+
+    def test_refresh_blocks_once_or_fails_fast_on_create_refusal(self):
+        from quicksight_migration.refresh import refresh_dataset
+        scope = {"AwsAccountId": TARGET, "DataSetId": "sales"}
+        ingestion_id = "qsm-" + hashlib.sha256(b"plan/sales/1").hexdigest()
+        request = {**scope, "IngestionId": ingestion_id}
+        create = {**request, "IngestionType": "FULL_REFRESH"}
+        blocker = {**scope, "IngestionId": "external"}
+        job = {"Arn": arn("dataset", "sales/ingestion/external", TARGET), "CreatedTime": 1,
+               "IngestionId": "external", "IngestionStatus": "RUNNING"}
+        client = aws_client("quicksight")
+        for outcome in ("complete", "empty", "second-conflict", "LimitExceededException", "ThrottlingException"):
+            with self.subTest(outcome=outcome), Stubber(client) as stub:
+                stub.add_client_error("describe_ingestion", "ResourceNotFoundException", expected_params=request)
+                limited = outcome in ("LimitExceededException", "ThrottlingException")
+                error = outcome if limited else "ResourceExistsException"
+                stub.add_client_error("create_ingestion", error, expected_params=create)
+                if not limited:
+                    stub.add_client_error("describe_ingestion", "ResourceNotFoundException", expected_params=request)
+                    running = [{**job, "IngestionId": "older", "CreatedTime": 0}, job]
+                    stub.add_response("list_ingestions", {"Ingestions": [] if outcome == "empty" else running}, scope)
+                if outcome in ("complete", "second-conflict"):
+                    stub.add_response("describe_ingestion", {"Ingestion": {**job, "IngestionStatus": "COMPLETED"}}, blocker)
+                    stub.add_client_error("describe_ingestion", "ResourceNotFoundException", expected_params=request)
+                    if outcome == "complete":
+                        stub.add_response("create_ingestion", {}, create)
+                        stub.add_response("describe_ingestion", {"Ingestion": {
+                            **job, "IngestionId": ingestion_id, "IngestionStatus": "COMPLETED"}}, request)
+                    else:
+                        stub.add_client_error("create_ingestion", error, expected_params=create)
+                        stub.add_client_error("describe_ingestion", "ResourceNotFoundException", expected_params=request)
+                with patch("quicksight_migration.refresh.time.sleep") as sleep, contextlib.redirect_stdout(io.StringIO()) as out:
+                    if outcome == "complete":
+                        refresh_dataset(client, client, TARGET, "sales", "plan", 900, 1)
+                        self.assertIn("waiting for running ingestion external on dataset sales", out.getvalue())
+                    else:
+                        with self.assertRaises(MigrationError) as failure:
+                            refresh_dataset(client, client, TARGET, "sales", "plan", 900, 1)
+                        if limited:
+                            self.assertIn(f"dataset sales: {error}; it is safe to rerun", str(failure.exception))
+                        else:
+                            self.assertEqual(str(failure.exception), "dataset sales: another ingestion is running or "
+                                             "AWS refused the refresh (ResourceExistsException); rerun verify --refresh later")
+                    if limited or outcome == "empty":
+                        sleep.assert_not_called()
+                stub.assert_no_pending_responses()
+
+    def test_refresh_rejects_missing_parent_and_cycle_before_writes(self):
+        from quicksight_migration.refresh import refresh_datasets
+        client = Mock()
+        for graph, message in [
+            ({"child": ("SPICE", {"missing"})}, "dataset child: parent missing was not verified"),
+            ({"a": ("SPICE", {"b"}), "b": ("SPICE", {"a"})}, r"cycle: (a -> b -> a|b -> a -> b)"),
+        ]:
+            with self.subTest(graph=graph), self.assertRaisesRegex(MigrationError, message):
+                refresh_datasets(client, client, TARGET, "plan", graph, 1, 1)
+        self.assertFalse(client.mock_calls)
 
     def test_wrong_target_account_is_rejected(self):
         client = aws_client("sts")

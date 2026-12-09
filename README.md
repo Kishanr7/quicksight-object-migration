@@ -62,8 +62,10 @@ ingestion per SPICE dataset, parents first. Direct-query datasets are skipped.
 The CLI prints ingestion IDs, status, and available ingested, dropped and total
 row counts. Rerun the same command after a timeout to resume. Completed
 ingestions are reported again without a new refresh. Failed or cancelled
-ingestions return a nonzero exit code; correct the cause and generate a fresh
-reviewed plan for a new ingestion ID.
+ingestions return a nonzero exit code. Correct the cause and use
+`--refresh --refresh-attempt 2` to start a new ingestion with the same plan.
+Attempts start at 1. Reuse the same number to resume. After re-applying the
+same plan, use a new attempt number to refresh its data again.
 
 ### Athena bindings
 

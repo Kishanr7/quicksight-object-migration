@@ -403,16 +403,18 @@ def verify_permissions(client, target, rules):
         raise MigrationError("permission verification failed: " + "; ".join(failures))
 
 
-def verify_plan(plan, *, refresh=False, timeout=900, interval=5):
+def verify_plan(plan, *, refresh=False, timeout=900, interval=5, attempt=1, on_verified=None):
     target = Environment.parse(plan["target"], "target")
     permissions = permission_rules(plan, target)
     session = connect(target)
     reader = quicksight_reader(session)
     refresh_inputs = {} if refresh else None
     checked = verify_deployment(reader, target, plan, permissions, refresh_inputs=refresh_inputs)
+    if on_verified is not None:
+        on_verified(plan, checked)
     if refresh:
         refresh_datasets(reader, quicksight(session), target.account_id, plan["plan_id"], refresh_inputs,
-                         timeout, interval)
+                         timeout, interval, attempt)
     return checked
 
 

@@ -637,6 +637,29 @@ class WireTests(unittest.TestCase):
         self.assertEqual([dataset for dataset, _ in calls], ["base", "sales", "base"])
         self.assertEqual(len({ingestion for _, ingestion in calls}), 3)
 
+    def test_retry_failed_refresh_with_new_attempt(self):
+        self.settings["override_permissions"] = dashboard_access("operations", "prod-readers")
+        self.prepare()
+        self.generate_plan()
+        self.apply()
+        args = ("--plan", self.plan)
+        self.run_cli("verify", *args, "--refresh-attempt", 1, fail="requires --refresh")
+        self.run_cli("verify", *args, "--refresh", "--refresh-attempt", 0, fail="must be a positive integer")
+        self.assertFalse(self.server.calls("create-ingestion"))
+        self.server.ingestion_status = "FAILED"
+        for extra in ((), ("--refresh-attempt", 1)):
+            failed = self.run_cli("verify", *args, "--refresh", *extra, fail="FAILED")
+            self.assertIn("to refresh again, rerun with --refresh-attempt 2", failed.stdout)
+            self.assertLess(failed.stdout.index("Verified 1"), failed.stdout.index("Dataset base"))
+            self.assertLess(failed.stdout.index("Verified the approved QuickSight permission"), failed.stdout.index("Dataset base"))
+        self.server.ingestion_status = "COMPLETED"
+        self.run_cli("verify", *args, "--refresh", "--refresh-attempt", 2)
+        repeated = self.run_cli("verify", *args, "--refresh", "--refresh-attempt", 2)
+        self.assertIn("to refresh again, rerun with --refresh-attempt 3", repeated.stdout)
+        plan_id = json.loads(self.plan.read_text())["plan_id"]
+        expected = [("base", "qsm-" + hashlib.sha256(f"{plan_id}/base/{n}".encode()).hexdigest()) for n in (1, 2)]
+        self.assertEqual(self.server.calls("create-ingestion"), expected)
+
     def test_refresh_requires_verified_target_and_reports_parent_failure(self):
         self.prepare()
         self.generate_plan()
