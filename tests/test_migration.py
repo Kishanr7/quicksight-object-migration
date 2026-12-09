@@ -94,12 +94,14 @@ def add_readback(stub, *, bucket=PROD, prefix="", dataset_account=TARGET, athena
             "Source": {"DataSetArn": arn("dataset", prefix + "base", TARGET)},
         }},
     }}, {**account, "DataSetId": prefix + "sales"})
+    physical = {"DataSourceArn": arn("datasource", prefix + "sales", TARGET),
+                "InputColumns": [{"Name": "id", "Type": "STRING"}]}
+    if athena_group:
+        physical.update(Schema="analytics", Name="orders")
     stub.add_response("describe_data_set", {"DataSet": {
         "Arn": arn("dataset", prefix + "base", TARGET),
-        "PhysicalTableMap": {"csv": {"S3Source": {
-            "DataSourceArn": arn("datasource", prefix + "sales", TARGET),
-            "InputColumns": [{"Name": "id", "Type": "STRING"}],
-        }}},
+        "PhysicalTableMap": {"orders" if athena_group else "csv": {
+            "RelationalTable" if athena_group else "S3Source": physical}},
     }}, {**account, "DataSetId": prefix + "base"})
     parameters = ({"AthenaParameters": {"WorkGroup": athena_group}} if athena_group else
                   {"S3Parameters": {"ManifestFileLocation": {"Bucket": bucket, "Key": KEY}}})
@@ -404,9 +406,10 @@ class MigrationTests(unittest.TestCase):
         assets = fixture_assets()
         assets["datasource/sales"]["type"] = "ATHENA"
         assets["dataset/base"]["physicalTableMap"] = {
-            "orders": {"relationalTable": {"dataSourceArn": arn("datasource", "sales"), "name": "orders"}}
+            "orders": {"relationalTable": {"dataSourceArn": arn("datasource", "sales"), "schema": "analytics", "name": "orders"}}
         }
         self.write_bundle(assets)
+        self.config["athena_databases"] = ["analytics"]
         self.config["bindings"]["sales"] = {"type": "athena", "work_group": "primary"}
         self.write_config()
         plan = self.plan()
@@ -418,8 +421,42 @@ class MigrationTests(unittest.TestCase):
         target = Environment.parse(plan["target"], "target")
         with Stubber(client) as stub:
             add_readback(stub, athena_group="primary")
-            self.assertEqual(verify_bindings(client, target, plan["expected_bindings"]), 1)
+            self.assertEqual(verify_bindings(client, target, plan["expected_bindings"],
+                                             athena_tables=plan["athena_tables"]), 1)
             stub.assert_no_pending_responses()
+
+    def test_same_account_athena_requires_explicit_shared_database(self):
+        assets = fixture_assets()
+        assets["datasource/sales"]["type"] = "ATHENA"
+        assets["dataset/base"]["physicalTableMap"] = {"t": {"relationalTable": {
+            "dataSourceArn": arn("datasource", "sales"), "schema": "dev_analytics", "name": "sales"}}}
+        self.write_bundle(assets)
+        self.config.update(target=self.config["source"], prefix="prod-")
+        self.config["bindings"]["sales"] = {"type": "athena", "work_group": "prod"}
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "athena_databases"):
+            self.plan()
+        self.config["athena_databases"] = ["prod_analytics"]
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "dataset base.*dev_analytics is not allowed"):
+            self.plan()
+        self.config["athena_databases"] = ["AwsDataCatalog.dev_analytics"]
+        self.write_config()
+        with self.assertRaisesRegex(MigrationError, "athena_shared_databases: true"):
+            self.plan()
+        self.config["athena_shared_databases"] = True
+        self.write_config()
+        plan = self.plan()
+        self.assertTrue(plan["athena_shared_databases"])
+        self.assertEqual(plan["athena_databases"], ["AwsDataCatalog.dev_analytics"])
+        self.assertEqual(plan["athena_tables"]["prod-base"]["t"], {
+            "data_source": "prod-sales", "catalog": "AwsDataCatalog", "database": "dev_analytics", "table": "sales"})
+        del plan["athena_tables"]
+        plan.pop("plan_id")
+        plan["plan_id"] = plan_digest(plan)
+        self.plan_path.write_text(json.dumps(plan))
+        with self.assertRaisesRegex(MigrationError, "regenerate the Athena plan"):
+            load_plan(self.plan_path)
 
     def test_invalid_athena_bindings_and_unsupported_connectors(self):
         for binding, error in [

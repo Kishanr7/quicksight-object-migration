@@ -3,7 +3,7 @@
 from botocore.exceptions import ClientError
 
 from .aws import connect, quicksight_reader
-from .model import Environment, MigrationError, SOURCE_PARAMETERS, identifier, planned_source_type, source_destination
+from .model import Environment, MigrationError, SOURCE_PARAMETERS, athena_queries, identifier, planned_source_type, query_comparisons, source_destination
 
 
 DESCRIBE = {
@@ -76,6 +76,12 @@ def preview_target(plan, *, require_complete=False):
             lines.append(f"CREATE  {label}")
             continue
         lines.append(f"REPLACE {label}")
+        tables = plan.get("athena_tables", {}).get(params.get("DataSetId"))
+        if method == "describe_data_set" and tables:
+            current = athena_queries(response["DataSet"], target, {q["data_source"] for q in tables.values()},
+                                     live=True, planned_ids=tables)
+            for _, comparison in query_comparisons(current, tables):
+                lines.append(f"  query (current -> planned): {comparison}")
         if planned is not None:
             source_type = response["DataSource"]["Type"]
             kind = planned_source_type(planned)

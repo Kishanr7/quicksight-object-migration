@@ -98,6 +98,39 @@ type, workgroup, and any configured role. The AWS connector also exposes Identit
 Center and consumer-account role chaining; these settings have no binding overrides
 in this version. [AWS Athena parameter reference](https://docs.aws.amazon.com/quicksight/latest/APIReference/API_AthenaParameters.html)
 
+### Review the databases and queries before import
+
+An Athena override changes only the workgroup and role. The dataset keeps its
+catalog, schema, table names and custom SQL. A prefix changes QuickSight IDs.
+In one account and region, the same names still point to the same tables.
+Environment-neutral names simplify promotion where separate environments resolve
+them to their intended data; confirm that resolution before signing.
+
+For a cross-account promotion, include the allowed target databases:
+
+```json
+{"bindings":{"orders":{"type":"athena","work_group":"prod"}},
+ "athena_databases":["analytics","ReportingCatalog.reports"]}
+```
+
+A bare database name uses `AwsDataCatalog`, also the default for an exported
+table with no catalog. For an intentional same-account, same-region shared
+database, use the following config fields:
+
+```json
+{"prefix":"prod-", "bindings":{"orders":{"type":"athena","work_group":"prod"}},
+ "athena_databases":["AwsDataCatalog.shared_reporting"], "athena_shared_databases":true}
+```
+
+If production should query a different database, prepare the dataset with the
+desired references before exporting. Review each custom SQL statement in the
+export, including qualified names and joins, then add `"athena_custom_sql":"reviewed"`.
+The database list is still required. SQL database access cannot be inferred from
+its hash. The plan records physical table IDs, data sources, relational names or
+full SHA-256 hashes of the exact UTF-8 query text. Diff compares current and
+planned queries. Apply and verify fail on drift, including whitespace changes to
+SQL. The reviewed bundle is imported byte-for-byte.
+
 ## Preview destination changes
 
 Run `qs-migrate diff --plan prod.plan.json` to check every planned destination

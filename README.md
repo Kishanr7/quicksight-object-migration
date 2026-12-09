@@ -58,12 +58,27 @@ IAM role is optional. Keep existing S3 entries in the same bindings object.
 
 ```json
 {
+  "athena_databases": ["analytics"],
   "bindings": {
     "orders": {"type": "athena", "work_group": "qa-analytics", "role_arn": "arn:aws:iam::111122223333:role/qs-athena"},
     "sales": {"manifest": "s3://qa-sales/manifests/sales.json"}
   }
 }
 ```
+
+Athena import overrides change only the workgroup and access role. Datasets
+retain their catalog, database, table names and custom SQL. For the cross-account
+example above, `analytics` means `AwsDataCatalog.analytics` in the destination.
+Use environment-neutral names backed by the intended data in each account.
+
+Within one account and region, `dev_analytics.sales` still resolves to the same
+table after import, even with a production workgroup or a prefixed dashboard ID.
+To share it deliberately, set `"athena_databases": ["AwsDataCatalog.dev_analytics"]`
+and `"athena_shared_databases": true`. For separate databases, change the source
+dataset to the intended references before exporting. For custom SQL, review the
+actual query in the export and set `"athena_custom_sql": "reviewed"` alongside
+the database list. The CLI pins the SQL hash; it cannot establish which databases
+the SQL accesses. Apply and verify compare the deployed queries to the reviewed plan.
 
 ### Preview destination changes
 

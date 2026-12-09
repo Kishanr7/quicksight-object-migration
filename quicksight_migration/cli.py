@@ -12,7 +12,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from .preview import preview_target
 from .approval import read_approval
 from .aws import apply_plan, export_bundle, private_opener, sign_plan, verify_plan
-from .model import build_plan, config_from, identifier, load_plan
+from .model import build_plan, config_from, identifier, load_plan, query_label
 
 
 def positive_seconds(value):
@@ -93,6 +93,17 @@ def main(argv=None):
                     destination = (f"Athena work group {binding['work_group']}"
                                    if binding.get("type") == "athena" else binding["manifest"])
                     print(f"  {dashboard} -> {' -> '.join(binding['path'])}: {destination}")
+                    if binding.get("type") == "athena":
+                        dataset, source = binding["path"][-2:]
+                        for query in plan["athena_tables"][dataset].values():
+                            if query["data_source"] != source:
+                                continue
+                            if "custom_sql_sha256" in query:
+                                print(f"    {query_label(query, short=True)}")
+                                print(f"    WARNING: dataset {dataset} uses reviewed custom SQL; "
+                                      "its databases cannot be checked against the allowlist.")
+                            else:
+                                print(f"    queries {query_label(query)}")
             if not args.offline:
                 sys.stdout.flush()
                 try:

@@ -27,7 +27,7 @@ from .approval import (
 from .model import (
     BODY_LIMIT, STAGED_LIMIT, PERMISSION_ASSETS, Environment, MigrationError, approval_mode, bundle_digest, dataset_links,
     inspect_bundle_inventory, permission_rules, plan_digest, resource_id, walk_paths,
-    SOURCE_PARAMETERS, planned_source_type, source_destination,
+    SOURCE_PARAMETERS, athena_queries, planned_source_type, query_comparisons, source_destination,
 )
 
 
@@ -311,7 +311,7 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
     return verify_deployment(reader, target, plan, permissions)
 
 
-def verify_bindings(client, target, expected, *, roles=None):
+def verify_bindings(client, target, expected, *, roles=None, athena_tables=None):
     account = {"AwsAccountId": target.account_id}
     datasets = {}
     sources = {}
@@ -323,6 +323,13 @@ def verify_bindings(client, target, expected, *, roles=None):
             data = client.describe_data_set(**account, DataSetId=dataset_id)["DataSet"]
             if resource_id(data["Arn"], "dataset", target) != dataset_id:
                 raise MigrationError(f"AWS returned an unexpected dataset for {dataset_id}")
+            if athena_tables and dataset_id in athena_tables:
+                planned = athena_tables[dataset_id]
+                current = athena_queries(data, target, {q["data_source"] for q in planned.values()},
+                                         live=True, planned_ids=planned)
+                for matches, difference in query_comparisons(current, planned):
+                    if not matches:
+                        failures.append(f"dataset {dataset_id} Athena query differs (current -> planned): {difference}")
             datasets[dataset_id] = dataset_links(data, target, live=True)
         return datasets[dataset_id]
 
@@ -405,6 +412,7 @@ def verify_deployment(client, target, plan, permissions):
         connection = parameters[SOURCE_PARAMETERS[planned_source_type(parameters)]]
         if "RoleArn" in connection:
             roles[override["DataSourceId"]] = connection["RoleArn"]
-    checked = verify_bindings(client, target, plan["expected_bindings"], roles=roles)
+    checked = verify_bindings(client, target, plan["expected_bindings"], roles=roles,
+                              athena_tables=plan.get("athena_tables"))
     verify_permissions(client, target, permissions)
     return checked
