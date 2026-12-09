@@ -9,6 +9,7 @@ from zipfile import BadZipFile
 
 from botocore.exceptions import BotoCoreError, ClientError
 
+from .backup import restore_plan
 from .preview import preview_target
 from .approval import read_approval
 from .aws import apply_plan, export_bundle, private_opener, sign_plan, verify_plan
@@ -45,6 +46,9 @@ def parser():
     plan.add_argument("--bundle", required=True, type=Path)
     plan.add_argument("--output", required=True, type=Path)
     plan.add_argument("--offline", action="store_true", help="skip all target AWS calls and credential discovery")
+    restore = commands.add_parser("restore-plan", help="plan rollback from a target backup")
+    for option in ("--backup", "--config", "--output"):
+        restore.add_argument(option, required=True, type=Path)
     diff = commands.add_parser("diff", help="preview target creates and replacements without writing to AWS")
     diff.add_argument("--plan", required=True, type=Path)
     sign = commands.add_parser("sign", help="approve the reviewed plan with an AWS KMS ML-DSA key")
@@ -57,11 +61,14 @@ def parser():
     apply = commands.add_parser("apply", help="run the planned import and verify the result")
     apply.add_argument("--bundle", required=True, type=Path)
     apply.add_argument("--plan", required=True, type=Path)
+    apply.add_argument("--backup", type=Path, metavar="DIR")
     apply.add_argument("--approval", type=Path, help="detached signed approval")
     apply.add_argument("--trusted-key-arn", help="full KMS key ARN from protected deployment settings")
     apply.add_argument("--unsigned-plan-id", help="reviewed plan ID for an explicitly unsigned deployment")
     verify = commands.add_parser("verify", help="verify the target and optionally refresh SPICE datasets")
     verify.add_argument("--plan", required=True, type=Path)
+    for command in (apply, verify):
+        command.add_argument("--allow-extra-grants", action="store_true", help="warn about extra grants on restored assets")
     verify.add_argument("--refresh", action="store_true", help="start or resume a full refresh of verified SPICE datasets")
     verify.add_argument("--refresh-attempt", type=int, help="positive ingestion attempt number with --refresh (default: 1)")
     for command in (export, apply, verify):
@@ -71,6 +78,9 @@ def parser():
 
 
 def print_verified(plan, checked):
+    if "restore" in plan:
+        print(f"Verified {checked} restored asset(s).", flush=True)
+        return
     has_athena = any(binding.get("type") == "athena"
                      for bindings in plan["expected_bindings"].values() for binding in bindings)
     label = "data source" if has_athena else "S3 manifest"
@@ -87,8 +97,9 @@ def main(argv=None):
             job_id = identifier(args.resume_job, "export job ID") if args.resume_job else None
             export_bundle(config_from(args.config), args.output, args.timeout, args.poll_interval, job_id)
             print(f"Exported {args.output}")
-        elif args.command == "plan":
-            plan = build_plan(args.bundle, config_from(args.config))
+        elif args.command in {"plan", "restore-plan"}:
+            plan = (restore_plan(args.backup, args.config) if args.command == "restore-plan"
+                    else build_plan(args.bundle, config_from(args.config)))
             if args.output.exists():
                 raise FileExistsError(f"output already exists: {args.output}")
             with open(args.output, "x", encoding="utf-8", opener=private_opener) as stream:
@@ -121,7 +132,18 @@ def main(argv=None):
                 target["account_id"], target["region"]
             ):
                 print("WARNING: athena_shared_databases has no effect across accounts or regions.")
-            if not args.offline:
+            if args.command == "restore-plan":
+                print("Grants restored from backup:")
+                for label, scopes in sorted(plan["restore"]["permissions"].items()):
+                    print(f"  {label}" + ("" if any(scopes.values()) else ": no grants"))
+                    for scope, grants in scopes.items():
+                        for grant in grants:
+                            print(f"    {scope}: {grant['principal']} {', '.join(grant['actions'])}")
+                for entry in plan["restore"]["left_in_place"]:
+                    print(f"  left in place: {entry}")
+                for binding in plan["override_parameters"].get("DataSources", []):
+                    print(f"  {binding['DataSourceId']}: {json.dumps(binding['DataSourceParameters'], sort_keys=True)}")
+            elif not args.offline:
                 sys.stdout.flush()
                 try:
                     preview, _ = preview_target(plan, require_complete=True)
@@ -155,12 +177,14 @@ def main(argv=None):
                 checked = apply_plan(
                     args.bundle, plan, args.timeout, args.poll_interval,
                     approval=read_approval(args.approval) if args.approval is not None else None,
-                    trusted_key=args.trusted_key_arn, unsigned_plan_id=args.unsigned_plan_id,
+                    trusted_key=args.trusted_key_arn, unsigned_plan_id=args.unsigned_plan_id, backup=args.backup,
+                    allow_extra_grants=args.allow_extra_grants, plan_path=args.plan,
                 )
                 print_verified(plan, checked)
             else:
                 verify_plan(plan, refresh=args.refresh, timeout=args.timeout, interval=args.poll_interval,
-                            attempt=args.refresh_attempt or 1, on_verified=print_verified)
+                            attempt=args.refresh_attempt or 1, on_verified=print_verified,
+                            allow_extra_grants=args.allow_extra_grants)
     except ClientError as exc:
         print(f"qs-migrate: AWS {exc.operation_name}: {exc.response['Error']['Code']}", file=sys.stderr)
         return 1

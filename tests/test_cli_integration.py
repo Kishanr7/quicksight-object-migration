@@ -68,6 +68,9 @@ class Sandbox(ThreadingHTTPServer):
         self.socket = context.wrap_socket(self.socket, server_side=True)
         self.endpoint = f"https://127.0.0.1:{self.server_port}"
         self.bundle = b""
+        self.backup_bundle = b""
+        self.preexisting = {}
+        self.backup_failure = False
         self.exports = {}
         self.imports = {}
         self.ingestions = {}
@@ -83,6 +86,7 @@ class Sandbox(ThreadingHTTPServer):
         self.download_redirect = None
         self.source_account = SOURCE
         self.permission_drift = False
+        self.restored_dashboard_grants = {}
         self.throttled_reads = 0
         self.deploy_prefixes = {TARGET_KEY: ""}
         self.approval_keys = {TRUSTED_KEY: TARGET_KEY}
@@ -165,6 +169,12 @@ class Handler(BaseHTTPRequestHandler):
                 "<UserId>TEST</UserId></GetCallerIdentityResult></GetCallerIdentityResponse>"
             ).encode(), headers={"Content-Type": "text/xml"})
         payload = json.loads(self.read_body())
+        if path == f"/accounts/{TARGET}/asset-bundle-export-jobs/export" and self.role_key() == TARGET_KEY:
+            self.server.operations.append(("backup-export", payload))
+            if self.server.backup_failure:
+                return self.error("AccessDeniedException", 403)
+            self.server.exports[payload["AssetBundleExportJobId"]] = payload
+            return self.respond({})
         if path == f"/accounts/{self.server.source_account}/asset-bundle-export-jobs/export" and self.role_key() == SOURCE_KEY:
             self.server.operations.append(("export", payload))
             self.server.exports[payload["AssetBundleExportJobId"]] = payload
@@ -182,10 +192,10 @@ class Handler(BaseHTTPRequestHandler):
             body = base64.b64decode(source["Body"]) if "Body" in source else self.server.objects[
                 urlsplit(source["S3Uri"]).path.lstrip("/")
             ]
-            if body != self.server.bundle or payload["FailureAction"] != "ROLLBACK":
+            if body not in (self.server.bundle, self.server.backup_bundle) or payload["FailureAction"] != "ROLLBACK":
                 return self.error("InvalidParameterValueException", 400)
             job = payload.copy()
-            if any("AthenaParameters" in item["DataSourceParameters"] for item in payload["OverrideParameters"]["DataSources"]):
+            if any("AthenaParameters" in item["DataSourceParameters"] for item in payload["OverrideParameters"].get("DataSources", [])):
                 with ZipFile(io.BytesIO(body)) as archive:
                     job["testPhysicalTables"] = json.loads(archive.read("dataset/base.json"))["physicalTableMap"]
             self.server.imports[payload["AssetBundleImportJobId"]] = job
@@ -254,6 +264,8 @@ class Handler(BaseHTTPRequestHandler):
                     {"Principal": principal, "Actions": grant["Actions"]}
                     for principal in grant.get("Principals", [])
                 ]}
+        if resource == "dashboards":
+            result.update(self.server.restored_dashboard_grants)
         if self.server.permission_drift and resource == "dashboards":
             result["Permissions"].append({
                 "Principal": arn("group", "default/unreviewed", TARGET), "Actions": ["quicksight:QueryDashboard"],
@@ -263,6 +275,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if path == "/backup.qs":
+            return self.respond(self.server.backup_bundle, headers={"Content-Type": "application/zip"})
+        if path.startswith(f"/accounts/{TARGET}/asset-bundle-export-jobs/") and self.role_key() == TARGET_KEY:
+            job = self.server.exports[path.rsplit("/", 1)[-1]]
+            return self.respond({**job, "JobStatus": "SUCCESSFUL", "DownloadUrl": self.server.endpoint + "/backup.qs"})
         if path == "/download.qs":
             self.server.operations.append(("download", None))
             if self.server.download_error:
@@ -310,10 +327,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.error("AccessDeniedException", 403)
         if resource not in SANDBOX_RESOURCES:
             return self.error("ResourceNotFoundException", 404)
+        if not self.server.imports and (resource, asset_id) in self.server.preexisting:
+            return self.respond(self.server.preexisting[resource, asset_id])
         for job in reversed(self.server.imports.values()):
             latest = job["OverrideParameters"]
             prefix = latest.get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources", "")
-            connections = {item["DataSourceId"]: item["DataSourceParameters"] for item in latest["DataSources"]}
+            connections = {item["DataSourceId"]: item["DataSourceParameters"] for item in latest.get("DataSources", [])}
             ids = connections if resource == "data-sources" else {prefix + name for name in SANDBOX_RESOURCES[resource][3]}
             if asset_id in ids:
                 break
@@ -375,6 +394,8 @@ class Handler(BaseHTTPRequestHandler):
                 }})
             params = connections[asset_id]["S3Parameters"]
             location = params["ManifestFileLocation"].copy()
+            if self.server.drift == "restore-manifest":
+                location["Bucket"] = PROD
             if self.server.drift == "manifest":
                 location["Bucket"] = DEV
             return self.respond({"DataSource": {
@@ -490,6 +511,169 @@ class WireTests(unittest.TestCase):
         self.bundle.write_bytes(self.server.bundle)
         self.plan_bundle()
         self.sign()
+
+    def prepare_partial_backup(self, *, dashboard=None):
+        self.prepare()
+        self.generate_plan()
+        assets = fixture_assets(TARGET)
+        assets["dashboard/operations"].update(dashboard or {})
+        self.server.preexisting = {
+            ("dashboards", "operations"): {"Dashboard": {"Arn": arn("dashboard", "operations", TARGET),
+                                                        "Version": {"VersionNumber": 7}}},
+            ("data-sources", "sales"): {"DataSource": {"Arn": arn("datasource", "sales", TARGET)}},
+        }
+        buffer = io.BytesIO()
+        with ZipFile(buffer, "w") as archive:
+            for name in ("dashboard/operations", "datasource/sales"):
+                archive.writestr(name + ".json", json.dumps(assets[name]))
+        self.server.backup_bundle = buffer.getvalue()
+        return self.root / "snapshots"
+
+    def test_backup_exports_replacements_before_import_and_signed_restore(self):
+        directory = self.prepare_partial_backup()
+        result = self.apply("--backup", directory)
+        plan_id = json.loads(self.plan.read_text())["plan_id"]
+        archive = directory / (plan_id + ".backup.qs")
+        metadata = json.loads(archive.with_suffix(".json").read_text())
+        self.assertEqual(archive.read_bytes(), self.server.backup_bundle)
+        self.assertIn(metadata["bundle_sha256"], result.stdout)
+        self.assertEqual(metadata["dashboard_versions"], {"dashboard/operations": 7})
+        request, = self.server.calls("backup-export")
+        self.assertEqual(set(request["ResourceArns"]), {arn("dashboard", "operations", TARGET),
+                                                       arn("datasource", "sales", TARGET)})
+        self.assertFalse(request["IncludeAllDependencies"])
+        self.assertTrue(request["IncludePermissions"])
+        operations = [name for name, _ in self.server.operations]
+        self.assertLess(operations.index("backup-export"), operations.index("import"))
+        self.bundle = archive
+        self.approval = self.root / "restore.approval"
+        self.plan = self.root / "restore.plan"
+        result = self.run_cli("restore-plan", "--backup", archive, "--config", self.config, "--output", self.plan)
+        self.assertIn("left in place: dataset/base", result.stdout)
+        self.assertIn("Approval: signed", result.stdout)
+        self.sign()
+        self.apply()
+        self.assertIn("Verified 2 restored asset(s)", self.run_cli("verify", "--plan", self.plan).stdout)
+        params = self.server.calls("import")[-1]["OverrideParameters"]
+        self.assertNotIn("ResourceIdOverrideConfiguration", params)
+        self.assertEqual(params["DataSources"][0]["DataSourceParameters"]["S3Parameters"]
+                         ["ManifestFileLocation"]["Bucket"], DEV)
+
+    def test_required_backup_is_reused_after_refused_import(self):
+        directory = self.prepare_partial_backup()
+        self.env["QS_MIGRATE_REQUIRE_BACKUP"] = "1"
+        self.server.import_error = ("AccessDeniedException", 403)
+        self.apply("--backup", directory, fail="AccessDeniedException")
+        manifest, = directory.glob("*.json")
+        original = json.loads(manifest.read_text())
+        self.server.import_error = None
+        for change in ({"plan_id": "other"}, {"bundle_sha256": "0"*64}, {"target": self.settings["source"]}):
+            manifest.write_text(json.dumps({**original, **change}))
+            self.apply("--backup", directory, fail="exists but does not match this plan")
+        manifest.write_text(json.dumps(original))
+        self.server.preexisting["data-sets", "base"] = {"DataSet": {"Arn": arn("dataset", "base", TARGET)}}
+        self.apply("--backup", directory, fail="target changed since the backup")
+        del self.server.preexisting["data-sets", "base"]
+        self.assertEqual(len(self.server.calls("import")), 1)
+        result = self.apply("--backup", directory)
+        self.assertIn("Reusing backup", result.stdout)
+        self.assertRegex(result.stdout, r"sha256 [0-9a-f]{64} \(taken .*\+00:00\)")
+        self.assertEqual(len(self.server.calls("backup-export")), 1)
+        self.assertEqual(len(self.server.calls("import")), 2)
+
+    def test_restore_reviews_and_verifies_direct_and_link_grants(self):
+        principal = arn("group", "default/users", TARGET)
+        action = "quicksight:QueryDashboard"
+        grant = {"principal": principal, "actions": [action]}
+        directory = self.prepare_partial_backup(dashboard={
+            "permissions": [grant], "linkSharingConfiguration": {"permissions": [grant]}})
+        self.apply("--backup", directory)
+        archive, = directory.glob("*.qs")
+        plan = self.root / "restore.plan"
+        result = self.run_cli("restore-plan", "--backup", archive, "--config", self.config, "--output", plan)
+        for line in ("Grants restored from backup:", "datasource/sales: no grants",
+                     f"permissions: {principal} {action}", f"link_sharing: {principal} {action}"):
+            self.assertIn(line, result.stdout)
+        reviewed = json.loads(plan.read_text())
+        reviewed["restore"]["permissions"]["dashboard/operations"]["permissions"] = []
+        tampered = self.root / "tampered.plan"
+        tampered.write_text(json.dumps(reviewed))
+        self.run_cli("verify", "--plan", tampered, fail="changed after creation")
+        self.bundle, self.plan, self.approval = archive, plan, self.root / "restore.approval"
+        self.sign()
+        self.server.permission_drift = True
+        mixed = self.apply(fail="restore import completed, but verification failed")
+        self.assertIn("missing restored grant", mixed.stderr)
+        self.assertIn("extra grant not in backup", mixed.stderr)
+        self.assertNotIn("--allow-extra-grants", mixed.stderr)
+        missing = self.apply("--allow-extra-grants", fail="missing restored grant")
+        self.assertIn("restore import completed", missing.stderr)
+        live = {"Principal": principal, "Actions": [action]}
+        self.server.restored_dashboard_grants = {"Permissions": [live]}
+        self.run_cli("verify", "--plan", plan, "--allow-extra-grants", fail="link_sharing: missing restored grant")
+        self.server.restored_dashboard_grants["LinkSharingConfiguration"] = {"Permissions": [live]}
+        self.server.permission_drift = True
+        strict = self.apply(fail="restore import completed, but verification failed")
+        self.assertIn(f'qs-migrate verify --plan "{plan}" --allow-extra-grants', strict.stderr)
+        allowed = self.apply("--allow-extra-grants")
+        self.assertIn("WARNING: dashboard/operations permissions: extra grant not in backup", allowed.stderr)
+        self.assertIn("Verified 2 restored asset(s)", allowed.stdout)
+        self.run_cli("verify", "--plan", plan, fail="extra grant not in backup")
+        self.server.drift = "data-role"  # AWS returns a RoleArn the archived binding did not set.
+        result = self.run_cli("verify", "--plan", plan, "--allow-extra-grants")
+        self.assertIn("WARNING: dashboard/operations permissions: extra grant not in backup", result.stderr)
+        self.server.drift = "restore-manifest"
+        self.run_cli("verify", "--plan", plan, "--allow-extra-grants", fail="binding differs from backup")
+
+    def test_forward_apply_and_verify_refuse_extra_grants_before_aws(self):
+        self.prepare()
+        self.generate_plan()
+        self.server.operations.clear()
+        message = "--allow-extra-grants applies only to restore plans"
+        self.apply("--allow-extra-grants", fail=message)
+        self.run_cli("verify", "--plan", self.plan, "--allow-extra-grants", fail=message)
+        self.assertFalse(self.server.operations)
+
+    def test_backup_policy_and_empty_target(self):
+        self.prepare()
+        self.generate_plan()
+        self.server.operations.clear()
+        self.env["QS_MIGRATE_REQUIRE_BACKUP"] = "invalid"
+        self.apply(fail="must be 0 or 1")
+        self.env["QS_MIGRATE_REQUIRE_BACKUP"] = "1"
+        self.apply(fail="requires --backup")
+        self.assertFalse(self.server.operations)
+        result = self.apply("--backup", self.root / "snapshots")
+        self.assertIn("No existing target assets to back up", result.stdout)
+        self.assertFalse(self.server.calls("backup-export"))
+        self.assertEqual(len(self.server.calls("import")), 1)
+
+    def test_backup_failure_and_existing_files_prevent_import(self):
+        directory = self.prepare_partial_backup()
+        self.server.backup_failure = True
+        self.apply("--backup", directory, fail="AccessDeniedException")
+        self.assertFalse(list(directory.iterdir()))
+        plan_id = json.loads(self.plan.read_text())["plan_id"]
+        for suffix in ("qs", "json"):
+            path = directory / f"{plan_id}.backup.{suffix}"
+            path.write_bytes(b"original")
+            self.apply("--backup", directory, fail="exists but does not match this plan")
+            self.assertEqual(path.read_bytes(), b"original")
+            path.unlink()
+        self.assertEqual(len(self.server.calls("backup-export")), 1)
+        self.assertFalse(self.server.calls("import"))
+
+    def test_restore_rejects_digest_and_target_mismatch(self):
+        directory = self.prepare_partial_backup()
+        self.apply("--backup", directory)
+        archive, = directory.glob("*.qs")
+        manifest = archive.with_suffix(".json")
+        original = json.loads(manifest.read_text())
+        for change, reason in (({"bundle_sha256": "0"*64}, "sha256"),
+                               ({"target": self.settings["source"]}, "target differs")):
+            manifest.write_text(json.dumps({**original, **change}))
+            self.run_cli("restore-plan", "--backup", archive, "--config", self.config,
+                         "--output", self.root / "rollback", fail=reason)
 
     def test_unsigned_plan_with_refresh_schedule_previews_and_applies(self):
         self.settings["approval"] = "none"

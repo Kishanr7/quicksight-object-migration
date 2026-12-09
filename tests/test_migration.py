@@ -76,6 +76,66 @@ def fixture_assets(account=SOURCE):
     }
 
 
+class BackupBindingTests(unittest.TestCase):
+    def test_athena_restore_uses_archived_workgroup_and_role(self):
+        from quicksight_migration.backup import backed_up_binding
+        role = f"arn:aws:iam::{TARGET}:role/analytics"
+        entry = backed_up_binding("a", {"type": "ATHENA", "dataSourceParameters": {
+            "athenaParameters": {"workGroup": "prior", "roleArn": role}}})
+        self.assertEqual(entry["DataSourceParameters"], {"AthenaParameters": {"WorkGroup": "prior", "RoleArn": role}})
+
+    def test_restore_s3_secret_reference_comes_from_backup(self):
+        from quicksight_migration.backup import backed_up_binding
+        source = fixture_assets(TARGET)["datasource/sales"]
+        secret = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:old"
+        source["credentials"] = {"secretArn": secret}
+        self.assertEqual(backed_up_binding("sales", source)["Credentials"], {"SecretArn": secret})
+
+    def test_athena_restore_verifies_planned_workgroup_and_role(self):
+        from quicksight_migration.backup import verify_restore
+        client = aws_client("quicksight")
+        target = Environment(TARGET, REGION)
+        label = "datasource/queries"
+        source = arn("datasource", "queries", TARGET)
+        role = f"arn:aws:iam::{TARGET}:role/analytics"
+        connection = {"WorkGroup": "analytics", "RoleArn": role}
+        request = {"AwsAccountId": TARGET, "DataSourceId": "queries"}
+        plan = {"planned_assets": [label + ".json"], "override_parameters": {"DataSources": [
+            {"DataSourceId": "queries", "DataSourceParameters": {"AthenaParameters": connection}}]},
+            "restore": {"exported_assets": {label: source},
+                        "permissions": {label: {"permissions": [], "link_sharing": []}}}}
+        for change in ({"WorkGroup": "other"}, {"RoleArn": role + "-other"}):
+            with self.subTest(change=change), Stubber(client) as stub:
+                stub.add_response("describe_data_source", {"DataSource": {
+                    "Arn": source, "Type": "ATHENA", "Status": "UPDATE_SUCCESSFUL",
+                    "DataSourceParameters": {"AthenaParameters": {**connection, **change}}}}, request)
+                with self.assertRaisesRegex(MigrationError, "binding differs from backup"):
+                    verify_restore(client, target, plan, None)
+
+    def test_partial_schedule_restore_verifies_its_recorded_arn(self):
+        from quicksight_migration.backup import verify_restore
+        client = aws_client("quicksight")
+        target = Environment(TARGET, REGION)
+        label = "refreshSchedule/sales/nightly"
+        schedule = arn("dataset", "sales/refresh-schedule/nightly", TARGET)
+        entry = "refreshSchedule/nightly.json"
+        plan = {"planned_assets": [entry], "override_parameters": {}, "refresh_schedule_datasets": {entry: "sales"},
+                "restore": {"exported_assets": {label: schedule},
+                            "permissions": {label: {"permissions": [], "link_sharing": []}}}}
+        with Stubber(client) as stub:
+            stub.add_response("describe_refresh_schedule", {"Arn": schedule},
+                              {"AwsAccountId": TARGET, "DataSetId": "sales", "ScheduleId": "nightly"})
+            self.assertEqual(verify_restore(client, target, plan, None), 1)
+            stub.assert_no_pending_responses()
+
+    def test_unsupported_backup_bindings_name_the_source(self):
+        from quicksight_migration.backup import backed_up_binding
+        for source in ({"type": "MYSQL"}, {"type": "ATHENA", "dataSourceParameters": {
+                "athenaParameters": {"workGroup": "prior", "consumerAccountRoleArn": "external"}}}):
+            with self.subTest(source=source), self.assertRaisesRegex(MigrationError, "cannot restore binding for data source sales"):
+                backed_up_binding("sales", source)
+
+
 def add_readback(stub, *, bucket=PROD, prefix="", dataset_account=TARGET, athena_group=None):
     account = {"AwsAccountId": TARGET}
     stub.add_response("describe_dashboard", {"Dashboard": {

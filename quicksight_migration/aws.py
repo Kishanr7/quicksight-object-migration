@@ -16,7 +16,7 @@ from pathlib import Path
 
 import boto3
 from botocore.config import Config
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from .refresh import refresh_datasets
 from .preflight import load_bundle
@@ -26,7 +26,7 @@ from .approval import (
     validate_approval, verify_signature,
 )
 from .model import (
-    BODY_LIMIT, STAGED_LIMIT, PERMISSION_ASSETS, Environment, MigrationError, approval_mode, bundle_digest, dataset_links,
+    BODY_LIMIT, STAGED_LIMIT, PERMISSION_ASSETS, Environment, ExtraRestoreGrants, MigrationError, approval_mode, bundle_digest, dataset_links,
     inspect_bundle_inventory, permission_rules, plan_digest, resource_id, walk_paths,
     SOURCE_PARAMETERS, athena_queries, planned_source_type, query_comparisons, source_destination,
 )
@@ -120,7 +120,7 @@ def private_opener(path, flags):
     return os.open(path, flags, 0o600)
 
 
-def download_bundle(url, output):
+def download_bundle(url, output, *, backup=False):
     if not isinstance(url, str) or urllib.parse.urlsplit(url).scheme != "https":
         raise MigrationError("AWS did not return an HTTPS bundle download URL")
     if output.exists():
@@ -137,7 +137,7 @@ def download_bundle(url, output):
                     stream.write(chunk)
         except (urllib.error.URLError, TimeoutError) as exc:
             raise MigrationError("bundle download failed; resume the export to refresh the URL") from exc
-        load_bundle(candidate)
+        load_bundle(candidate, require_dashboard=not backup)
         os.link(candidate, output)
 
 
@@ -156,6 +156,10 @@ def export_bundle(config, output, timeout, interval, job_id=None):
         f"arn:{partition}:quicksight:{source.region}:{source.account_id}:dashboard/{dashboard_id}"
         for dashboard_id in config["dashboard_ids"]
     ]
+    export_assets(client, reader, source, arns, output, timeout, interval, job_id=job_id)
+
+
+def export_assets(client, reader, source, arns, output, timeout, interval, *, job_id=None, backup=False):
     if job_id is None:
         job_id = "qsm-export-" + uuid.uuid4().hex
         print(f"Export job {job_id}", flush=True)
@@ -163,8 +167,8 @@ def export_bundle(config, output, timeout, interval, job_id=None):
             AwsAccountId=source.account_id,
             AssetBundleExportJobId=job_id,
             ResourceArns=arns,
-            IncludeAllDependencies=True,
-            IncludePermissions=False,
+            IncludeAllDependencies=not backup,
+            IncludePermissions=backup,
             ExportFormat="QUICKSIGHT_JSON",
         )
     result = wait_for_job(
@@ -174,11 +178,11 @@ def export_bundle(config, output, timeout, interval, job_id=None):
         job_id, timeout, interval,
     )
     if (set(result.get("ResourceArns", ())) != set(arns)
-            or result.get("IncludeAllDependencies") is not True
-            or result.get("IncludePermissions", False)
+            or result.get("IncludeAllDependencies") != (not backup)
+            or result.get("IncludePermissions", False) != backup
             or result.get("ExportFormat") != "QUICKSIGHT_JSON"):
-        raise MigrationError(f"export job {job_id} does not match the requested dashboard export")
-    download_bundle(result.get("DownloadUrl"), output)
+        raise MigrationError(f"export job {job_id} does not match the requested asset export")
+    download_bundle(result.get("DownloadUrl"), output, backup=backup)
 
 
 def import_source(bundle, plan, session, target):
@@ -218,6 +222,10 @@ def check_plan_bundle(bundle, plan, now):
         raise MigrationError("plan timestamp is outside the safe import window; generate a fresh plan")
     if bundle_digest(bundle) != plan["bundle_sha256"]:
         raise MigrationError("bundle changed after planning")
+    if "restore" in plan:
+        from .backup import validate_restore
+        validate_restore(bundle, plan)
+        return
     prefix = plan["override_parameters"].get("ResourceIdOverrideConfiguration", {}).get(
         "PrefixForAllResources", ""
     )
@@ -261,7 +269,19 @@ def check_unsigned_runner(account_id):
         raise MigrationError(f"target account {account_id} is outside QS_MIGRATE_UNSIGNED_ACCOUNTS")
 
 
-def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=None, unsigned_plan_id=None):
+def check_grant_option(plan, allow_extra_grants):
+    if allow_extra_grants and "restore" not in plan:
+        raise MigrationError("--allow-extra-grants applies only to restore plans")
+
+
+def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=None, unsigned_plan_id=None,
+               backup=None, allow_extra_grants=False, plan_path="<plan>"):
+    check_grant_option(plan, allow_extra_grants)
+    policy = os.environ.get("QS_MIGRATE_REQUIRE_BACKUP", "0")
+    if policy not in {"0", "1"}:
+        raise MigrationError("QS_MIGRATE_REQUIRE_BACKUP must be 0 or 1")
+    if policy == "1" and backup is None:
+        raise MigrationError("QS_MIGRATE_REQUIRE_BACKUP=1 requires --backup DIR")
     check_plan_bundle(bundle, plan, int(time.time()))
     mode = approval_mode(plan)
     claims = None
@@ -294,6 +314,11 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
     except ClientError as exc:
         if exc.response["Error"]["Code"] != "ResourceNotFoundException":
             raise
+        if backup is not None:
+            from .backup import backup_target
+            if claims is not None:
+                check_approval_window(claims)
+            backup_target(backup, plan, target, client, reader, timeout, interval)
         try:
             overrides = {"OverridePermissions": plan["override_permissions"]} if "override_permissions" in plan else {}
             if claims is not None:
@@ -309,7 +334,16 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
             if start_error.response["Error"]["Code"] not in {"ResourceExistsException", "ConflictException"}:
                 raise
     wait_for_job(lambda: reader.describe_asset_bundle_import_job(**request), job_id, timeout, interval)
-    return verify_deployment(reader, target, plan, permissions)
+    try:
+        return verify_deployment(reader, target, plan, permissions, allow_extra_grants=allow_extra_grants)
+    except (ValueError, ClientError, BotoCoreError, KeyError, TypeError, OSError) as exc:
+        if "restore" not in plan:
+            raise
+        hint = f'qs-migrate verify --plan "{plan_path}"'
+        if isinstance(exc, ExtraRestoreGrants):
+            hint += " --allow-extra-grants"
+        raise MigrationError(f"restore import completed, but verification failed: {exc}; "
+                             f"inspect the target, then rerun {hint}") from exc
 
 
 def verify_bindings(client, target, expected, *, roles=None, athena_tables=None, refresh_inputs=None):
@@ -383,19 +417,30 @@ def verify_bindings(client, target, expected, *, roles=None, athena_tables=None,
     return checked
 
 
+def live_permissions(client, target, kind, stem, operation, asset_id):
+    request = {"AwsAccountId": target.account_id, f"{stem}Id": asset_id}
+    grants = {"Permissions": set(), "LinkSharingConfiguration": set()}
+    while True:
+        response = getattr(client, operation)(**request)
+        arn_key = "Arn" if kind == "folder" else f"{stem}Arn"
+        if resource_id(response[arn_key], kind, target) != asset_id:
+            raise MigrationError(f"AWS returned unexpected permissions for {kind} {asset_id}")
+        for scope, actual in grants.items():
+            parent = response.get(scope, {}) if scope == "LinkSharingConfiguration" else response
+            actual.update((grant["Principal"], action)
+                          for grant in parent.get("Permissions", []) for action in grant["Actions"])
+        if not response.get("NextToken"):
+            return grants
+        request["NextToken"] = response["NextToken"]
+
+
 def verify_permissions(client, target, rules):
     failures = []
     for (group, asset_id), scopes in sorted(rules.items()):
         kind, stem, operation = PERMISSION_ASSETS[group]
-        response = getattr(client, operation)(AwsAccountId=target.account_id, **{f"{stem}Id": asset_id})
-        if resource_id(response[f"{stem}Arn"], kind, target) != asset_id:
-            raise MigrationError(f"AWS returned unexpected permissions for {kind} {asset_id}")
+        grants = live_permissions(client, target, kind, stem, operation, asset_id)
         for scope, expected in sorted(scopes.items()):
-            parent = response.get(scope, {}) if scope == "LinkSharingConfiguration" else response
-            actual = {
-                (grant["Principal"], action)
-                for grant in parent.get("Permissions", []) for action in grant["Actions"]
-            }
+            actual = grants[scope]
             if actual != expected:
                 missing, extra = len(expected - actual), len(actual - expected)
                 failures.append(f"{kind} {asset_id} {scope}: {missing} missing, {extra} unexpected grants")
@@ -403,13 +448,15 @@ def verify_permissions(client, target, rules):
         raise MigrationError("permission verification failed: " + "; ".join(failures))
 
 
-def verify_plan(plan, *, refresh=False, timeout=900, interval=5, attempt=1, on_verified=None):
+def verify_plan(plan, *, refresh=False, timeout=900, interval=5, attempt=1, on_verified=None, allow_extra_grants=False):
+    check_grant_option(plan, allow_extra_grants)
     target = Environment.parse(plan["target"], "target")
     permissions = permission_rules(plan, target)
     session = connect(target)
     reader = quicksight_reader(session)
     refresh_inputs = {} if refresh else None
-    checked = verify_deployment(reader, target, plan, permissions, refresh_inputs=refresh_inputs)
+    checked = verify_deployment(reader, target, plan, permissions, refresh_inputs=refresh_inputs,
+                                allow_extra_grants=allow_extra_grants)
     if on_verified is not None:
         on_verified(plan, checked)
     if refresh:
@@ -418,7 +465,10 @@ def verify_plan(plan, *, refresh=False, timeout=900, interval=5, attempt=1, on_v
     return checked
 
 
-def verify_deployment(client, target, plan, permissions, *, refresh_inputs=None):
+def verify_deployment(client, target, plan, permissions, *, refresh_inputs=None, allow_extra_grants=False):
+    if "restore" in plan:
+        from .backup import verify_restore
+        return verify_restore(client, target, plan, refresh_inputs, allow_extra_grants=allow_extra_grants)
     roles = {}
     for override in plan["override_parameters"]["DataSources"]:
         parameters = override["DataSourceParameters"]

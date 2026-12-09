@@ -208,6 +208,29 @@ its data again. If another ingestion holds the dataset, the CLI looks for an
 active ingestion on the newest page, waits within the original deadline, and
 tries once more. A quota or throttling error can be retried with the same attempt.
 
+## Backup and rollback
+
+Set `QS_MIGRATE_REQUIRE_BACKUP=1` on production runners. The target role needs `quicksight:StartAssetBundleExportJob`, `quicksight:DescribeAssetBundleExportJob`, permission to export the selected resources and their grants, and the asset-specific `Describe*` actions listed under target preview. Serialize changes to the same assets while taking the backup and importing. QuickSight runs those operations separately.
+
+1. Add `--backup snapshots` to the approved forward apply. The tool describes the planned assets, exports the existing ones with permissions and without dependencies, then prints the backup path and SHA-256 before starting the import. An empty target needs no export. A failed export, an unsupported restore binding or a mismatched backup stops the new import. Resuming an existing import job skips snapshot creation.
+2. Store `<plan_id>.backup.qs` with `<plan_id>.backup.json` in a private directory. The JSON identifies the target, export time, SHA-256, replaced ARNs, observed dashboard versions, and assets that the import would create. Each snapshot can cover up to 100 replaced assets. For a backup over 20 MiB, the forward plan must specify a target staging bucket.
+3. For rollback, substitute the saved filename for `BACKUP.backup.qs` below (keep the original `.backup.qs` suffix). Use the config for the original target. Restore checks the target and bundle digest, retains the exported resource IDs, and derives all S3 and Athena bindings from the backup. From the config it reads only the source and target environments and approval mode. Review the plan, including its list of assets left in place.
+4. Run the usual signing, apply and verification commands. Capture a separate backup of the current state when applying the restore.
+
+```sh
+qs-migrate restore-plan --backup BACKUP.backup.qs --config config.json --output restore.json
+qs-migrate sign --plan restore.json --bundle BACKUP.backup.qs --key-arn "$KEY_ARN" --signer-profile approver --output restore.approval.json
+# Optional for reviewed forward-import grants: append --allow-extra-grants.
+qs-migrate apply --plan restore.json --bundle BACKUP.backup.qs --approval restore.approval.json --trusted-key-arn "$KEY_ARN" --backup before-restore
+qs-migrate verify --plan restore.json
+```
+
+For an explicitly unsigned sandbox restore, supply the reviewed **restore** plan ID to `apply --unsigned-plan-id` in place of the signing arguments. All runner approval controls apply. A restore leaves forward-created assets in place, cannot undo earlier SPICE refreshes and cannot recover credentials changed outside QuickSight. Compare the restored dashboard with the recorded pre-import version in the sandbox.
+
+Allow time for the backup export in the approval window. If the approval expires, sign again and rerun apply. If the import never started, the rerun reuses a matching backup after checking its digest, restore metadata and which target assets exist. It does not compare live definitions. A partial or mismatched backup is refused and never overwritten. With `--backup`, a target data source the tool cannot restore (such as Redshift) blocks the forward import. Production runners with `QS_MIGRATE_REQUIRE_BACKUP=1` need the unsupported binding resolved before deployment.
+
+Restore applies the embedded grants. Review the principals, actions and dashboard link sharing under **Grants restored from backup**. Give the verifier the corresponding `quicksight:Describe*Permissions` actions on the restored assets. Missing and extra grants fail verification by default. Whether AWS adds imported grants to existing permissions is pending a sandbox check. If it does, and you have confirmed the extras were granted by the forward import, optionally append `--allow-extra-grants` to the restore apply command. Apply and standalone verify then warn about extras and still fail on missing grants. Both commands reject the flag for forward plans.
+
 ## Live sandbox acceptance
 
 Use an S3-backed test dashboard with harmless data and two QuickSight-enabled
