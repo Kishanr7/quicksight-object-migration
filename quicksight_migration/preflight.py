@@ -9,6 +9,8 @@ import json
 from pathlib import PurePosixPath
 from zipfile import ZIP_BZIP2, ZIP_DEFLATED, ZIP_LZMA, ZIP_STORED, ZipFile
 
+from .sql import SQL_ENGINES, SQL_PARAMETERS
+
 # Expansion limits for bundle contents. zipfile stops reading a member at its
 # declared size and fails the CRC check if the data runs longer, so checking
 # declared sizes bounds what json.load can read.
@@ -156,6 +158,8 @@ def check_bundle(assets, overrides, allowlist, work_groups=()):
                 group = overrides.get(source_id, {}).get("AthenaParameters", {}).get("WorkGroup")
                 if group not in work_groups:
                     findings.append(f"{source_path}: unexpected Athena work group {group}")
+                checked += 1
+            elif source.get("type") in SQL_ENGINES and set(overrides.get(source_id, {})) & set(SQL_PARAMETERS.values()):
                 checked += 1
             elif not source.get("type"):
                 findings.append(f"{source_path}: missing data source type")

@@ -18,6 +18,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from .sql import connection_comparisons
 from .refresh import refresh_datasets
 from .preflight import load_bundle
 
@@ -28,7 +29,7 @@ from .approval import (
 from .model import (
     BODY_LIMIT, STAGED_LIMIT, PERMISSION_ASSETS, Environment, ExtraRestoreGrants, MigrationError, approval_mode, bundle_digest, dataset_links,
     inspect_bundle_inventory, permission_rules, plan_digest, resource_id, walk_paths,
-    SOURCE_PARAMETERS, athena_queries, planned_source_type, query_comparisons, source_destination,
+    SOURCE_PARAMETERS, sql_queries, planned_source_type, query_comparisons, source_destination,
 )
 
 
@@ -346,7 +347,7 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
                              f"inspect the target, then rerun {hint}") from exc
 
 
-def verify_bindings(client, target, expected, *, roles=None, athena_tables=None, refresh_inputs=None):
+def verify_bindings(client, target, expected, *, roles=None, athena_tables=None, sql_overrides=None, refresh_inputs=None):
     account = {"AwsAccountId": target.account_id}
     datasets = {}
     sources = {}
@@ -360,11 +361,13 @@ def verify_bindings(client, target, expected, *, roles=None, athena_tables=None,
                 raise MigrationError(f"AWS returned an unexpected dataset for {dataset_id}")
             if athena_tables and dataset_id in athena_tables:
                 planned = athena_tables[dataset_id]
-                current = athena_queries(data, target, {q["data_source"] for q in planned.values()},
-                                         dataset_id=dataset_id, live=True, planned_ids=planned)
+                current = sql_queries(data, target, {q["data_source"] for q in planned.values()},
+                                         dataset_id=dataset_id, live=True, planned_ids=planned,
+                                      relational_sources=sql_overrides or {})
                 for matches, difference in query_comparisons(current, planned):
                     if not matches:
-                        failures.append(f"dataset {dataset_id} Athena query differs (current -> planned): {difference}")
+                        engine = "SQL" if sql_overrides else "Athena"
+                        failures.append(f"dataset {dataset_id} {engine} query differs (current -> planned): {difference}")
             datasets[dataset_id] = dataset_links(data, target, live=True)
             if refresh_inputs is not None:
                 parents, _ = datasets[dataset_id]
@@ -402,6 +405,12 @@ def verify_bindings(client, target, expected, *, roles=None, athena_tables=None,
             kind = binding.get("type", "s3").upper()
             if data.get("Type") != kind:
                 failures.append(f"{label}: expected type {kind}, found {data.get('Type')}")
+                continue
+            if sql_overrides and source_id in sql_overrides:
+                for field, actual, wanted in connection_comparisons(kind, sql_overrides[source_id], data):
+                    if actual != wanted:
+                        failures.append(f"{label}: {field} expected {wanted}, found {actual}")
+                checked += 1
                 continue
             params = data.get("DataSourceParameters", {}).get(SOURCE_PARAMETERS[kind], {})
             if roles and source_id in roles and params.get("RoleArn") != roles[source_id]:
@@ -470,12 +479,17 @@ def verify_deployment(client, target, plan, permissions, *, refresh_inputs=None,
         from .backup import verify_restore
         return verify_restore(client, target, plan, refresh_inputs, allow_extra_grants=allow_extra_grants)
     roles = {}
+    sql_overrides = {}
     for override in plan["override_parameters"]["DataSources"]:
+        if override["DataSourceId"] in plan.get("sql_types", {}):
+            sql_overrides[override["DataSourceId"]] = override
+            continue
         parameters = override["DataSourceParameters"]
         connection = parameters[SOURCE_PARAMETERS[planned_source_type(parameters)]]
         if "RoleArn" in connection:
             roles[override["DataSourceId"]] = connection["RoleArn"]
     checked = verify_bindings(client, target, plan["expected_bindings"], roles=roles,
-                              athena_tables=plan.get("athena_tables"), refresh_inputs=refresh_inputs)
+                              athena_tables=plan.get("sql_tables", plan.get("athena_tables")),
+                              sql_overrides=sql_overrides, refresh_inputs=refresh_inputs)
     verify_permissions(client, target, permissions)
     return checked

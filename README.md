@@ -1,6 +1,6 @@
 # QuickSight Object Migration
 
-`qs-migrate` promotes Amazon QuickSight dashboards backed by S3 or Athena between AWS
+`qs-migrate` promotes Amazon QuickSight dashboards backed by S3, Athena, Redshift, RDS or Aurora between AWS
 environments. It exports dashboard dependencies, produces a reviewable plan,
 requires a signed approval by default before import, and reads back the published dashboard
 to verify its data source bindings.
@@ -21,7 +21,7 @@ python -m pip install quicksight-object-migration
 
 Copy [examples/migration.json](https://github.com/Kishanr7/quicksight-object-migration/blob/main/examples/migration.json) to `migration.json`.
 Set the source and target accounts, regions, profiles, and source dashboard
-IDs. Map each source data source ID to its target S3 manifest or Athena SQL workgroup.
+IDs. Map each source data source ID to its target manifest, Athena workgroup or database connection.
 See [Cross-account and same-account setup](https://github.com/Kishanr7/quicksight-object-migration/blob/main/docs/migration-setup.md) for role
 permissions and examples for QA and production in one account.
 
@@ -216,6 +216,12 @@ patched runtime linked to OpenSSL 3.5 or newer and see
 [AWS's hybrid TLS guidance](https://docs.aws.amazon.com/sdkref/latest/guide/pqtls-details.html)
 for runtime requirements and handshake verification.
 
+## Redshift, RDS and Aurora
+
+Bind each SQL data source to an existing target database and Secrets Manager ARN. Specify a VPC connection ARN for private access. Review the endpoint or instance ID, database, tables and any custom SQL before signing. SQL statements require `"sql_custom_sql": "reviewed"`; the plan pins their hashes. Apply, verify and diff use QuickSight readback without retrieving the password.
+
+Config examples and IAM requirements are in the [SQL setup guide](docs/migration-setup.md#redshift-rds-and-aurora-bindings), including [provisioned Redshift](docs/migration-setup.md#provisioned-redshift), [Serverless](docs/migration-setup.md#redshift-serverless), [RDS instance IDs](docs/migration-setup.md#rds-instance), [Aurora PostgreSQL](docs/migration-setup.md#aurora-postgresql), [PostgreSQL](docs/migration-setup.md#postgresql), [MySQL](docs/migration-setup.md#mysql) and [Aurora MySQL](docs/migration-setup.md#aurora-mysql).
+
 ## Backup and rollback
 
 Add `--backup snapshots` to the reviewed `apply` command to save the current target assets it will replace, including their QuickSight permissions. Set `QS_MIGRATE_REQUIRE_BACKUP=1` on production runners. Grant the target role `quicksight:StartAssetBundleExportJob`, `quicksight:DescribeAssetBundleExportJob`, and the asset-specific Describe actions used by `diff`.
@@ -224,7 +230,7 @@ Keep the resulting `<plan_id>.backup.qs` and `.backup.json` together. To roll ba
 
 Newly created assets stay in place. Restoring definitions cannot reverse a SPICE data refresh or recover data source credentials changed outside QuickSight. [Full rollback commands and permissions](docs/migration-setup.md#backup-and-rollback)
 
-Allow time for the backup export in the approval window. If the approval expires, sign again and rerun apply. If the import never started, the rerun reuses a matching backup after checking its digest, restore metadata and which target assets exist. It does not compare live definitions. A partial or mismatched backup is refused and never overwritten. With `--backup`, a target data source the tool cannot restore (such as Redshift) blocks the forward import. Production runners with `QS_MIGRATE_REQUIRE_BACKUP=1` need the unsupported binding resolved before deployment.
+Allow time for the backup export in the approval window. If the approval expires, sign again and rerun apply. If the import never started, the rerun reuses a matching backup after checking its digest, restore metadata and which target assets exist. It does not compare live definitions. A partial or mismatched backup is refused and never overwritten. With `--backup`, a target data source the tool cannot restore (such as Oracle) blocks the forward import. Production runners with `QS_MIGRATE_REQUIRE_BACKUP=1` need the unsupported binding resolved before deployment.
 
 Restore applies the embedded grants. Review the principals, actions and dashboard link sharing under **Grants restored from backup**. Give the verifier the corresponding `quicksight:Describe*Permissions` actions on the restored assets. Missing and extra grants fail verification by default. Whether AWS adds imported grants to existing permissions is pending a sandbox check. If it does, and you have confirmed the extras were granted by the forward import, optionally append `--allow-extra-grants` to the restore apply command. Apply and standalone verify then warn about extras and still fail on missing grants. Both commands reject the flag for forward plans.
 
@@ -236,7 +242,7 @@ qs-migrate apply --plan restore.json --bundle BACKUP.backup.qs --approval restor
 
 ## Supported scope
 
-The tool handles S3 manifest and Athena dashboards, including mixed-source dashboards, and their bundled dependencies
+The tool handles S3, Athena, Redshift, PostgreSQL, MySQL and Aurora dashboards, including mixed-source dashboards, and their bundled dependencies
 through the native Asset Bundle APIs. The planner rejects other data source
 types. Verification checks published bindings, configured roles, and explicit
 grants. S3 object contents, SPICE freshness, dashboard visuals, group membership,

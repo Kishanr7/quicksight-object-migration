@@ -7,6 +7,7 @@ import secrets
 import time
 from dataclasses import dataclass
 
+from .sql import SQL_ENGINES, SQL_PARAMETERS, sql_override
 from .preflight import check_bundle, load_bundle, open_bundle, references, unique_fields
 
 
@@ -153,7 +154,7 @@ def config_from(path):
     athena_settings = {key for key in raw if key.startswith("athena_")} if isinstance(raw, dict) else set()
     config = object_fields(
         raw, "configuration", ("source", "target", "dashboard_ids", "bindings"),
-        ("prefix", "override_permissions", "staging_bucket", "approval", *athena_settings),
+        ("prefix", "override_permissions", "staging_bucket", "approval", "sql_custom_sql", *athena_settings),
     )
     approval_mode(config)
     source = Environment.parse(config["source"], "source")
@@ -188,6 +189,12 @@ def config_from(path):
             fields = object_fields(binding, label, ("work_group",), ("type", "role_arn"))
             if not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", text(fields["work_group"], "work_group")):
                 raise MigrationError(f"{label}: invalid Athena work_group name")
+        elif kind in SQL_PARAMETERS:
+            try:
+                sql_override(source_id, binding, target)
+            except ValueError as exc:
+                raise MigrationError(f"{label}: {exc}") from exc
+            continue
         else:
             raise MigrationError(f"{label}: type {kind!r} is not supported yet")
         for field, service in (("role_arn", "iam"), ("secret_arn", "secretsmanager")):
@@ -199,6 +206,9 @@ def config_from(path):
                     raise MigrationError(f"{field} for {source_id} must be an IAM role ARN")
                 if field == "secret_arn" and not role[5].startswith("secret:"):
                     raise MigrationError(f"{field} for {source_id} must be a Secrets Manager secret ARN")
+    if "sql_custom_sql" in config and (config["sql_custom_sql"] != "reviewed" or
+            not any(b.get("type") in SQL_PARAMETERS for b in bindings.values())):
+        raise MigrationError('sql_custom_sql requires a SQL binding and the value "reviewed"')
     if any(binding.get("type") == "athena" for binding in bindings.values()):
         unknown = athena_settings.difference(ATHENA_SETTINGS)
         if unknown:
@@ -242,7 +252,7 @@ def dataset_links(dataset, environment, *, live=False):
     )
 
 
-def athena_queries(dataset, environment, sources, *, dataset_id, live=False, prefix="", planned_ids=()):
+def sql_queries(dataset, environment, sources, *, dataset_id, live=False, prefix="", planned_ids=(), relational_sources=()):
     """Index query definitions by physical table ID so swaps and duplicates remain visible."""
     def field(name):
         return name[0].upper() + name[1:] if live else name
@@ -252,28 +262,34 @@ def athena_queries(dataset, environment, sources, *, dataset_id, live=False, pre
         for shape, table in physical.items():
             if shape not in (field("relationalTable"), field("customSql")):
                 for arn in references(table, field("dataSourceArn")):
-                    if resource_id(arn, "datasource", environment) in sources:
-                        raise MigrationError(f"physical table {table_id}: unsupported Athena query shape {shape}")
+                    linked_source = resource_id(arn, "datasource", environment)
+                    if linked_source in sources:
+                        engine = "SQL" if linked_source in relational_sources else "Athena"
+                        raise MigrationError(f"dataset {dataset_id}, physical table {table_id}: unsupported {engine} query shape {shape}")
                 continue
             if table is None:
                 continue
             source = resource_id(table.get(field("dataSourceArn")), "datasource", environment)
             if source not in sources and table_id not in planned_ids:
                 continue
+            relational = source in relational_sources
+            engine = "SQL" if relational else "Athena"
             context = f"dataset {dataset_id}, physical table {table_id}"
             query = {"data_source": prefix + source}
             if shape == field("customSql"):
                 sql = table.get(field("sqlQuery"))
                 if not isinstance(sql, str) or not sql.strip():
-                    raise MigrationError(f"{context}: Athena custom SQL (sqlQuery) is missing or invalid")
+                    raise MigrationError(f"{context}: {engine} custom SQL (sqlQuery) is missing or invalid")
                 query["custom_sql_sha256"] = hashlib.sha256(sql.encode("utf-8")).hexdigest()
             else:
                 for key, attribute, label in (("catalog", "catalog", "Athena catalog"),
                                               ("database", "schema", "Athena database (schema)"),
                                               ("table", "name", "Athena table name")):
-                    value = table.get(field(attribute), DEFAULT_CATALOG if key == "catalog" else None)
+                    value = table.get(field(attribute), DEFAULT_CATALOG if key == "catalog" and not relational else None)
+                    if value is None and relational and key in {"catalog", "database"}:
+                        continue
                     if value is None:
-                        raise MigrationError(f"{context}: {label} is missing")
+                        raise MigrationError(f"{context}: {label.replace('Athena', engine)} is missing")
                     query[key] = text(value, f"{context}: {label}")
             queries[table_id] = query
     return queries
@@ -285,7 +301,7 @@ def query_label(query, *, short=False):
     if "custom_sql_sha256" in query:
         digest = query["custom_sql_sha256"]
         return "custom SQL " + (digest[:12] if short else digest)
-    return f"{query['catalog']}.{query['database']}.{query['table']}"
+    return ".".join(query[key] for key in ("catalog", "database", "table") if key in query)
 
 
 def query_comparisons(actual, planned):
@@ -486,8 +502,22 @@ def build_plan(bundle, config):
             identifier(prefix + asset_id, f"target {kind} ID")
     overrides = {}
     api_entries = []
+    sql_types = {}
     for source_id, binding in sorted(config["bindings"].items()):
         kind = assets["datasource"][source_id].get("type")
+        if binding.get("type") in SQL_PARAMETERS:
+            try:
+                entry = sql_override(prefix + source_id, binding, target, kind)
+            except ValueError as exc:
+                raise MigrationError(str(exc)) from exc
+            if assets["datasource"][source_id].get("vpcConnectionProperties") and "VpcConnectionProperties" not in entry:
+                raise MigrationError(f"binding {source_id} requires an explicit target VPC connection")
+            sql_types[prefix + source_id] = kind
+            api_entries.append(entry)
+            overrides[source_id] = entry["DataSourceParameters"]
+            continue
+        if kind in SQL_ENGINES:
+            raise MigrationError(f"binding {source_id} must match bundle data source type {kind}")
         if kind not in SOURCE_PARAMETERS:
             raise MigrationError(f"data source {source_id}: type {kind!r} is not supported yet")
         if binding.get("type", "s3") != kind.lower():
@@ -536,7 +566,9 @@ def build_plan(bundle, config):
         for path in paths:
             binding = config["bindings"][path[-1]]
             expected_binding = {"path": [prefix + asset_id for asset_id in path]}
-            if binding.get("type") == "athena":
+            if prefix + path[-1] in sql_types:
+                expected_binding["type"] = sql_types[prefix + path[-1]].lower()
+            elif binding.get("type") == "athena":
                 expected_binding.update(type="athena", work_group=binding["work_group"])
             else:
                 expected_binding["manifest"] = binding["manifest"]
@@ -546,15 +578,25 @@ def build_plan(bundle, config):
         raise MigrationError("bundle contains data sources outside the selected dashboard paths")
     athena_sources = {key for key, binding in config["bindings"].items() if binding.get("type") == "athena"}
     athena_tables = {}
-    if athena_sources:
-        allowed = allowed_athena_databases(config)
+    sql_tables = {}
+    relational = {key for key, b in config["bindings"].items() if b.get("type") in SQL_PARAMETERS}
+    if athena_sources or relational:
+        allowed = allowed_athena_databases(config) if athena_sources else set()
         for dataset_id in sorted(seen_datasets):
             dataset = assets["dataset"][dataset_id]
-            queries = athena_queries(dataset, source, athena_sources, dataset_id=dataset_id, prefix=prefix)
+            queries = sql_queries(dataset, source, athena_sources | relational, dataset_id=dataset_id,
+                                  prefix=prefix, relational_sources=relational)
+            if queries and relational:
+                sql_tables[prefix + dataset_id] = queries
             _, linked = dataset_links(dataset, source)
-            if {q["data_source"] for q in queries.values()} != {prefix + key for key in linked & athena_sources}:
-                raise MigrationError(f"dataset {dataset_id}: unrecognized Athena physical table format")
+            if {q["data_source"] for q in queries.values()} != {prefix + key for key in linked & (athena_sources | relational)}:
+                engine = "SQL" if linked & relational else "Athena"
+                raise MigrationError(f"dataset {dataset_id}: unrecognized {engine} physical table format")
             for query in queries.values():
+                if query["data_source"] in sql_types:
+                    if "custom_sql_sha256" in query and config.get("sql_custom_sql") != "reviewed":
+                        raise MigrationError(f'dataset {dataset_id} requires sql_custom_sql: "reviewed"')
+                    continue
                 if "custom_sql_sha256" in query:
                     if config.get("athena_custom_sql") != "reviewed":
                         raise MigrationError(f'dataset {dataset_id} requires athena_custom_sql: "reviewed"')
@@ -568,8 +610,9 @@ def build_plan(bundle, config):
                 if source.key() == target.key() and not config.get("athena_shared_databases"):
                     raise MigrationError(f"dataset {dataset_id}: sharing source database {'.'.join(database)} "
                                          "requires athena_shared_databases: true")
-            if queries:
-                athena_tables[prefix + dataset_id] = queries
+            legacy = {k: q for k, q in queries.items() if q["data_source"] not in sql_types}
+            if legacy:
+                athena_tables[prefix + dataset_id] = legacy
     schedule_parents = {}
     inventory = inspect_bundle_inventory(
         bundle, seen_datasets, local_prefix=prefix if source.key() == target.key() else "",
@@ -592,6 +635,12 @@ def build_plan(bundle, config):
         "expected_bindings": expected,
         "planned_assets": inventory,
     }
+    if sql_types:
+        if any(path.split("/")[0].lower() == "vpcconnection" for path in inventory):
+            raise MigrationError("SQL promotions require existing target VPC connections; remove bundled VPC assets")
+        payload.update(sql_types=sql_types, sql_tables=sql_tables)
+        if "sql_custom_sql" in config:
+            payload["sql_custom_sql"] = config["sql_custom_sql"]
     if athena_sources:
         payload["athena_tables"] = athena_tables
         payload.update({key: config[key] for key in ATHENA_SETTINGS if key in config})
@@ -614,7 +663,7 @@ def load_plan(path):
     required = {"schema_version", "created_at", "source", "target", "bundle_sha256",
                 "override_parameters", "expected_bindings"}
     optional = {"override_permissions", "staging_bucket", "nonce", "planned_assets", "approval", "refresh_schedule_datasets",
-                "athena_tables", "restore", *ATHENA_SETTINGS}
+                "athena_tables", "sql_tables", "sql_types", "sql_custom_sql", "restore", *ATHENA_SETTINGS}
     extra = payload.keys() - required - optional
     if extra:
         raise MigrationError(f"plan contains unknown fields {sorted(extra)} from a different version; "
@@ -623,6 +672,13 @@ def load_plan(path):
     approval_mode(plan)
     for bindings in plan["expected_bindings"].values():
         for binding in bindings:
+            if binding.get("type", "").upper() in SQL_ENGINES:
+                dataset, source = binding["path"][-2:]
+                queries = [q for q in plan.get("sql_tables", {}).get(dataset, {}).values() if q["data_source"] == source]
+                if not queries or plan.get("sql_types", {}).get(source) != binding["type"].upper():
+                    raise MigrationError("regenerate the SQL plan to review its connection and queries")
+                if any("custom_sql_sha256" in q for q in queries) and plan.get("sql_custom_sql") != "reviewed":
+                    raise MigrationError('SQL custom queries require sql_custom_sql: "reviewed"')
             if binding.get("type") == "athena":
                 dataset, source = binding["path"][-2:]
                 queries = plan.get("athena_tables", {}).get(dataset, {})
