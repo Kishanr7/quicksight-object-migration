@@ -516,6 +516,13 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(MigrationError, "includes source permissions"):
             self.apply_approved(plan)
 
+    def test_added_field_with_original_plan_id_reports_changed_plan(self):
+        plan = self.plan()
+        plan["future_option"] = True
+        self.plan_path.write_text(json.dumps(plan))
+        with self.assertRaisesRegex(MigrationError, "plan is unsupported or changed after creation; generate it again"):
+            load_plan(self.plan_path)
+
     def test_unknown_plan_field_requests_regeneration_with_matching_version(self):
         plan = self.plan()
         plan.pop("plan_id")

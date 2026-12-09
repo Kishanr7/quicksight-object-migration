@@ -796,6 +796,15 @@ class WireTests(unittest.TestCase):
         self.run_cli("apply", *args, "--unsigned-plan-id", reviewed, fail="differs from the reviewed plan")
         self.assertFalse(self.server.operations)
 
+    def test_signed_apply_succeeds_with_restrictive_unsigned_runner_policy(self):
+        self.prepare()
+        self.generate_plan()
+        self.env["QS_MIGRATE_REQUIRE_SIGNED"] = "1"
+        self.env["QS_MIGRATE_UNSIGNED_ACCOUNTS"] = SOURCE
+        self.assertIn("Verified 1 S3 manifest binding", self.apply().stdout)
+        self.assertEqual(len(self.server.calls("kms-verify")), 1)
+        self.assertEqual(len(self.server.calls("import")), 1)
+
     def test_unsigned_apply_verifies_and_resumes_without_kms(self):
         self.settings["approval"] = "none"
         self.prepare()
