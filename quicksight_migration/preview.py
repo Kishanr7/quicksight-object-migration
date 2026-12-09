@@ -79,7 +79,7 @@ def preview_target(plan, *, require_complete=False):
         tables = plan.get("athena_tables", {}).get(params.get("DataSetId"))
         if method == "describe_data_set" and tables:
             current = athena_queries(response["DataSet"], target, {q["data_source"] for q in tables.values()},
-                                     live=True, planned_ids=tables)
+                                     dataset_id=params["DataSetId"], live=True, planned_ids=tables)
             for _, comparison in query_comparisons(current, tables):
                 lines.append(f"  query (current -> planned): {comparison}")
         if planned is not None:

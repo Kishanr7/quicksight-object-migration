@@ -136,7 +136,7 @@ def allowed_athena_databases(config):
             parts.insert(0, DEFAULT_CATALOG)
         if len(parts) != 2 or any(not part or part != part.strip() for part in parts):
             raise MigrationError("athena_databases entries must be database or catalog.database")
-        allowed.add(tuple(parts))
+        allowed.add(tuple(part.casefold() for part in parts))
     if "athena_custom_sql" in config and config["athena_custom_sql"] != "reviewed":
         raise MigrationError('athena_custom_sql must be "reviewed"')
     if "athena_shared_databases" in config and type(config["athena_shared_databases"]) is not bool:
@@ -145,9 +145,11 @@ def allowed_athena_databases(config):
 
 
 def config_from(path):
+    raw = read_json(path)
+    athena_settings = {key for key in raw if key.startswith("athena_")} if isinstance(raw, dict) else set()
     config = object_fields(
-        read_json(path), "configuration", ("source", "target", "dashboard_ids", "bindings"),
-        ("prefix", "override_permissions", "staging_bucket", "approval", *ATHENA_SETTINGS),
+        raw, "configuration", ("source", "target", "dashboard_ids", "bindings"),
+        ("prefix", "override_permissions", "staging_bucket", "approval", *athena_settings),
     )
     approval_mode(config)
     source = Environment.parse(config["source"], "source")
@@ -194,7 +196,12 @@ def config_from(path):
                 if field == "secret_arn" and not role[5].startswith("secret:"):
                     raise MigrationError(f"{field} for {source_id} must be a Secrets Manager secret ARN")
     if any(binding.get("type") == "athena" for binding in bindings.values()):
+        unknown = athena_settings.difference(ATHENA_SETTINGS)
+        if unknown:
+            raise MigrationError(f"configuration: unknown fields {sorted(unknown)}")
         allowed_athena_databases(config)
+    elif athena_settings:
+        raise MigrationError("athena_* settings require at least one Athena binding")
     if "override_permissions" in config and not isinstance(config["override_permissions"], dict):
         raise MigrationError("override_permissions must use AWS OverridePermissions JSON")
     if "staging_bucket" in config:
@@ -231,7 +238,7 @@ def dataset_links(dataset, environment, *, live=False):
     )
 
 
-def athena_queries(dataset, environment, sources, *, live=False, prefix="", planned_ids=()):
+def athena_queries(dataset, environment, sources, *, dataset_id, live=False, prefix="", planned_ids=()):
     """Index query definitions by physical table ID so swaps and duplicates remain visible."""
     def field(name):
         return name[0].upper() + name[1:] if live else name
@@ -249,16 +256,21 @@ def athena_queries(dataset, environment, sources, *, live=False, prefix="", plan
             source = resource_id(table.get(field("dataSourceArn")), "datasource", environment)
             if source not in sources and table_id not in planned_ids:
                 continue
+            context = f"dataset {dataset_id}, physical table {table_id}"
             query = {"data_source": prefix + source}
             if shape == field("customSql"):
                 sql = table.get(field("sqlQuery"))
                 if not isinstance(sql, str) or not sql.strip():
-                    raise MigrationError(f"physical table {table_id} is missing its custom SQL")
+                    raise MigrationError(f"{context}: Athena custom SQL (sqlQuery) is missing or invalid")
                 query["custom_sql_sha256"] = hashlib.sha256(sql.encode("utf-8")).hexdigest()
             else:
-                query.update(catalog=text(table.get(field("catalog"), DEFAULT_CATALOG), "Athena catalog"),
-                             database=text(table.get(field("schema")), "Athena database (schema)"),
-                             table=text(table.get(field("name")), "Athena table name"))
+                for key, attribute, label in (("catalog", "catalog", "Athena catalog"),
+                                              ("database", "schema", "Athena database (schema)"),
+                                              ("table", "name", "Athena table name")):
+                    value = table.get(field(attribute), DEFAULT_CATALOG if key == "catalog" else None)
+                    if value is None:
+                        raise MigrationError(f"{context}: {label} is missing")
+                    query[key] = text(value, f"{context}: {label}")
             queries[table_id] = query
     return queries
 
@@ -515,7 +527,7 @@ def build_plan(bundle, config):
         allowed = allowed_athena_databases(config)
         for dataset_id in sorted(seen_datasets):
             dataset = assets["dataset"][dataset_id]
-            queries = athena_queries(dataset, source, athena_sources, prefix=prefix)
+            queries = athena_queries(dataset, source, athena_sources, dataset_id=dataset_id, prefix=prefix)
             _, linked = dataset_links(dataset, source)
             if {q["data_source"] for q in queries.values()} != {prefix + key for key in linked & athena_sources}:
                 raise MigrationError(f"dataset {dataset_id}: unrecognized Athena physical table format")
@@ -523,9 +535,12 @@ def build_plan(bundle, config):
                 if "custom_sql_sha256" in query:
                     if config.get("athena_custom_sql") != "reviewed":
                         raise MigrationError(f'dataset {dataset_id} requires athena_custom_sql: "reviewed"')
+                    if source.key() == target.key() and not config.get("athena_shared_databases"):
+                        raise MigrationError(f"dataset {dataset_id}: custom SQL in the same account and region "
+                                             "queries the source databases; set athena_shared_databases: true")
                     continue
                 database = (query["catalog"], query["database"])
-                if database not in allowed:
+                if tuple(part.casefold() for part in database) not in allowed:
                     raise MigrationError(f"dataset {dataset_id}: database {'.'.join(database)} is not allowed")
                 if source.key() == target.key() and not config.get("athena_shared_databases"):
                     raise MigrationError(f"dataset {dataset_id}: sharing source database {'.'.join(database)} "

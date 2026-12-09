@@ -125,7 +125,9 @@ database, use the following config fields:
 If production should query a different database, prepare the dataset with the
 desired references before exporting. Review each custom SQL statement in the
 export, including qualified names and joins, then add `"athena_custom_sql":"reviewed"`.
-The database list is still required. SQL database access cannot be inferred from
+The database list is still required. Same-account, same-region custom SQL also requires
+`"athena_shared_databases": true`. Catalog and database names in the allowlist
+are matched without regard to case. The plan preserves their original spelling. SQL database access cannot be inferred from
 its hash. The plan records physical table IDs, data sources, relational names or
 full SHA-256 hashes of the exact UTF-8 query text. Diff compares current and
 planned queries. Apply and verify fail on drift, including whitespace changes to

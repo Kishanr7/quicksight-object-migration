@@ -409,7 +409,7 @@ class MigrationTests(unittest.TestCase):
             "orders": {"relationalTable": {"dataSourceArn": arn("datasource", "sales"), "schema": "analytics", "name": "orders"}}
         }
         self.write_bundle(assets)
-        self.config["athena_databases"] = ["analytics"]
+        self.config["athena_databases"] = ["Analytics"]
         self.config["bindings"]["sales"] = {"type": "athena", "work_group": "primary"}
         self.write_config()
         plan = self.plan()
@@ -440,7 +440,7 @@ class MigrationTests(unittest.TestCase):
         self.write_config()
         with self.assertRaisesRegex(MigrationError, "dataset base.*dev_analytics is not allowed"):
             self.plan()
-        self.config["athena_databases"] = ["AwsDataCatalog.dev_analytics"]
+        self.config["athena_databases"] = ["AWSDATACATALOG.Dev_Analytics"]
         self.write_config()
         with self.assertRaisesRegex(MigrationError, "athena_shared_databases: true"):
             self.plan()
@@ -448,7 +448,7 @@ class MigrationTests(unittest.TestCase):
         self.write_config()
         plan = self.plan()
         self.assertTrue(plan["athena_shared_databases"])
-        self.assertEqual(plan["athena_databases"], ["AwsDataCatalog.dev_analytics"])
+        self.assertEqual(plan["athena_databases"], ["AWSDATACATALOG.Dev_Analytics"])
         self.assertEqual(plan["athena_tables"]["prod-base"]["t"], {
             "data_source": "prod-sales", "catalog": "AwsDataCatalog", "database": "dev_analytics", "table": "sales"})
         del plan["athena_tables"]
@@ -457,6 +457,64 @@ class MigrationTests(unittest.TestCase):
         self.plan_path.write_text(json.dumps(plan))
         with self.assertRaisesRegex(MigrationError, "regenerate the Athena plan"):
             load_plan(self.plan_path)
+
+    def test_custom_sql_sharing_policy_and_ineffective_flag_warning(self):
+        assets = fixture_assets()
+        assets["datasource/sales"]["type"] = "ATHENA"
+        assets["dataset/base"]["physicalTableMap"] = {"q": {"customSql": {
+            "dataSourceArn": arn("datasource", "sales"), "sqlQuery": "SELECT 1"}}}
+        self.write_bundle(assets)
+        self.config.update(bindings={"sales": {"type": "athena", "work_group": "prod"}},
+                           athena_databases=["db"], athena_custom_sql="reviewed", prefix="prod-")
+        for account, region in [(SOURCE, REGION), (TARGET, REGION), (SOURCE, "eu-west-1")]:
+            with self.subTest(account=account, region=region):
+                same = (account, region) == (SOURCE, REGION)
+                self.config["target"] = {"account_id": account, "region": region}
+                self.config.pop("athena_shared_databases", None)
+                self.write_config()
+                if same:
+                    with self.assertRaisesRegex(MigrationError, "dataset base: custom SQL in the same account and "
+                                                "region queries the source databases; set athena_shared_databases: true"):
+                        self.plan()
+                else:
+                    self.assertEqual(self.plan()["athena_custom_sql"], "reviewed")
+                self.config["athena_shared_databases"] = True
+                self.write_config()
+                result, summary, error = self.run_cli("plan", "--offline", "--config", self.config_path,
+                                                     "--bundle", self.bundle, "--output", self.plan_path)
+                self.assertEqual(result, 0, error)
+                self.assertEqual("athena_shared_databases has no effect" in summary, not same)
+                self.plan_path.unlink()
+
+    def test_athena_field_errors_identify_the_dataset_and_physical_table(self):
+        assets = fixture_assets()
+        assets["datasource/sales"]["type"] = "ATHENA"
+        self.config.update(bindings={"sales": {"type": "athena", "work_group": "prod"}}, athena_databases=["db"])
+        self.write_config()
+        for shape, fields, reason in [
+            ("relationalTable", {"name": "orders"}, "Athena database (schema) is missing"),
+            ("relationalTable", {"schema": "db"}, "Athena table name is missing"),
+            ("relationalTable", {"catalog": None}, "Athena catalog is missing"),
+            ("customSql", {}, "Athena custom SQL (sqlQuery) is missing"),
+        ]:
+            with self.subTest(reason=reason):
+                assets["dataset/base"]["physicalTableMap"] = {"t": {shape: {
+                    "dataSourceArn": arn("datasource", "sales"), **fields}}}
+                self.write_bundle(assets)
+                with self.assertRaises(MigrationError) as failure:
+                    self.plan()
+                self.assertIn(f"dataset base, physical table t: {reason}", str(failure.exception))
+
+    def test_s3_only_config_rejects_athena_settings(self):
+        for key, value in [("athena_shared_databases", False), ("athena_databases", []),
+                           ("athena_custom_sql", "reviewed"), ("athena_typo", True)]:
+            with self.subTest(key=key):
+                self.config[key] = value
+                self.write_config()
+                with self.assertRaises(MigrationError) as failure:
+                    config_from(self.config_path)
+                self.assertEqual(str(failure.exception), "athena_* settings require at least one Athena binding")
+                del self.config[key]
 
     def test_invalid_athena_bindings_and_unsupported_connectors(self):
         for binding, error in [

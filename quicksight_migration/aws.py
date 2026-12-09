@@ -326,7 +326,7 @@ def verify_bindings(client, target, expected, *, roles=None, athena_tables=None)
             if athena_tables and dataset_id in athena_tables:
                 planned = athena_tables[dataset_id]
                 current = athena_queries(data, target, {q["data_source"] for q in planned.values()},
-                                         live=True, planned_ids=planned)
+                                         dataset_id=dataset_id, live=True, planned_ids=planned)
                 for matches, difference in query_comparisons(current, planned):
                     if not matches:
                         failures.append(f"dataset {dataset_id} Athena query differs (current -> planned): {difference}")

@@ -78,7 +78,9 @@ and `"athena_shared_databases": true`. For separate databases, change the source
 dataset to the intended references before exporting. For custom SQL, review the
 actual query in the export and set `"athena_custom_sql": "reviewed"` alongside
 the database list. The CLI pins the SQL hash; it cannot establish which databases
-the SQL accesses. Apply and verify compare the deployed queries to the reviewed plan.
+the SQL accesses. Same-account, same-region custom SQL also requires
+`"athena_shared_databases": true`. Catalog and database names in the allowlist
+are matched without regard to case. The plan preserves their original spelling. Apply and verify compare the deployed queries to the reviewed plan.
 
 ### Preview destination changes
 

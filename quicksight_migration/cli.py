@@ -104,6 +104,11 @@ def main(argv=None):
                                       "its databases cannot be checked against the allowlist.")
                             else:
                                 print(f"    queries {query_label(query)}")
+            source = plan["source"]
+            if plan.get("athena_shared_databases") and (source["account_id"], source["region"]) != (
+                target["account_id"], target["region"]
+            ):
+                print("WARNING: athena_shared_databases has no effect across accounts or regions.")
             if not args.offline:
                 sys.stdout.flush()
                 try:
