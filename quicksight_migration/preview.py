@@ -28,11 +28,14 @@ def target_assets(plan):
     sources = {item["DataSourceId"]: item["DataSourceParameters"]["S3Parameters"]
                for item in overrides["DataSources"]}
     assets = []
+    unknown = []
+    bundled = set(inventory)
     for name in inventory:
         kind, _, filename = name.partition("/")
         operation = DESCRIBE.get(kind.lower())
         if not operation or not filename.endswith(".json"):
-            raise MigrationError(f"cannot preview inventory entry {name!r}: unknown asset type or format")
+            unknown.append(f"UNKNOWN {name}: unknown asset type or format")
+            continue
         method, field = operation
         asset_id = identifier(prefix + filename[:-5], "target asset ID")
         label = f"{kind}/{asset_id}"
@@ -40,12 +43,19 @@ def target_assets(plan):
         if field == "ScheduleId":
             parent = plan.get("refresh_schedule_datasets", {}).get(name)
             if not parent:
-                raise MigrationError(f"{name}: missing parent dataset ID; regenerate the plan from the export")
+                recorded = name in plan.get("refresh_schedule_datasets", {})
+                reason = "names no dataset" if recorded else "has no parent dataset recorded in this plan"
+                unknown.append(f"UNKNOWN {name}: refresh schedule {name} {reason}")
+                continue
+            if f"dataset/{parent}.json" not in bundled:
+                unknown.append(f"UNKNOWN {name}: refresh schedule {name} belongs to dataset {parent}, "
+                               "which is not in this plan")
+                continue
             params["DataSetId"] = identifier(prefix + parent, "target dataset ID")
             label = f"{kind}/{params['DataSetId']}/{asset_id}"
         planned = sources[asset_id] if field == "DataSourceId" else None
         assets.append((label, method, params, planned))
-    return assets
+    return assets, unknown
 
 
 def manifest(params):
@@ -53,9 +63,11 @@ def manifest(params):
     return f"s3://{location['Bucket']}/{location['Key']}" if location else "(none)"
 
 
-def preview_target(plan):
+def preview_target(plan, *, require_complete=False):
     target = Environment.parse(plan["target"], "target")
-    assets = target_assets(plan)
+    assets, unknown = target_assets(plan)
+    if require_complete and unknown:
+        raise MigrationError("; ".join(unknown))
     client = quicksight_reader(connect(target))
     lines = []
     created = 0
@@ -70,9 +82,13 @@ def preview_target(plan):
             continue
         lines.append(f"REPLACE {label}")
         if planned is not None:
+            source_type = response["DataSource"]["Type"]
+            mismatch = " (type mismatch)" if source_type != "S3" else ""
+            lines.append(f"  type: {source_type} -> S3{mismatch}")
             current = response["DataSource"].get("DataSourceParameters", {}).get("S3Parameters", {})
             lines.append(f"  manifest: {manifest(current)} -> {manifest(planned)}")
             lines.append(f"  role: {current.get('RoleArn', '(none)')} -> {planned.get('RoleArn', '(unspecified)')}")
+    lines.extend(unknown)
     lines.append(f"Target preview for {target.account_id}/{target.region}: "
-                 f"{created} create, {len(assets) - created} replace")
-    return "\n".join(lines)
+                 f"{created} create, {len(assets) - created} replace, {len(unknown)} unknown")
+    return "\n".join(lines), len(unknown)

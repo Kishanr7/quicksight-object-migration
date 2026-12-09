@@ -239,8 +239,7 @@ def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", sche
                 parent = asset.get("dataSetId")
                 if not parent and isinstance(asset.get("dataSetArn"), str):
                     parent = asset["dataSetArn"].split(":dataset/")[-1]
-                if isinstance(parent, str) and parent in selected_datasets:
-                    schedule_parents[name] = parent
+                schedule_parents[name] = parent if isinstance(parent, str) and parent else None
             inventory.append(name)
     if len(inventory) != len(set(inventory)):
         raise MigrationError("bundle contains duplicate resource files")

@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import boto3
+from botocore.exceptions import CredentialRetrievalError, SSOTokenLoadError
 from botocore.stub import ANY, Stubber
 
 from quicksight_migration.approval import approval_claims
@@ -568,6 +569,47 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(MigrationError, "dataset path empty has no data source"):
             self.plan()
 
+    def test_plan_survives_target_identity_and_credential_failures(self):
+        args = ("plan", "--config", self.config_path, "--bundle", self.bundle, "--output", self.plan_path)
+        with (patch("quicksight_migration.model.time.time", return_value=123456),
+              patch("quicksight_migration.model.secrets.token_hex", return_value="fixed")):
+            self.assertEqual(self.run_cli(*args, "--offline")[0], 0)
+            offline = self.plan_path.read_bytes()
+
+            def check(reason):
+                self.plan_path.unlink()
+                code, summary, warning = self.run_cli(*args)
+                self.assertEqual(code, 0)
+                self.assertIn("Bundle contains", summary)
+                self.assertEqual(self.plan_path.read_bytes(), offline)
+                self.assertEqual(len(warning.splitlines()), 1)
+                self.assertIn("Target preview skipped:", warning)
+                self.assertIn(reason, warning)
+                self.assertIn("qs-migrate diff --plan", warning)
+                diff_code, _, diff_error = self.run_cli("diff", "--plan", self.plan_path)
+                self.assertEqual(diff_code, 1)
+                self.assertIn(reason, diff_error)
+
+            for exc in (SSOTokenLoadError(error_msg="expired SSO token"),
+                        CredentialRetrievalError(provider="process", error_msg="credential process failed")):
+                with self.subTest(error=type(exc).__name__), patch(
+                    "quicksight_migration.aws.boto3.Session", side_effect=exc
+                ):
+                    check(str(exc))
+
+            for error in ("wrong account", "AccessDeniedException", "ExpiredTokenException"):
+                sts = aws_client("sts")
+                with (self.subTest(error=error), Stubber(sts) as stub,
+                      patch("quicksight_migration.aws.boto3.Session") as session):
+                    session.return_value.client.return_value = sts
+                    for _ in range(2):
+                        if error == "wrong account":
+                            stub.add_response("get_caller_identity", {"Account": SOURCE}, {})
+                        else:
+                            stub.add_client_error("get_caller_identity", service_error_code=error, expected_params={})
+                    check("credentials do not belong" if error == "wrong account" else error)
+                    stub.assert_no_pending_responses()
+
     def test_diff_describes_schedule_with_prefixed_dataset_and_schedule(self):
         from quicksight_migration.preview import preview_target
         assets = fixture_assets()
@@ -590,7 +632,9 @@ class MigrationTests(unittest.TestCase):
                                       expected_params={"AwsAccountId": TARGET, **params})
             with patch("quicksight_migration.preview.connect") as session:
                 session.return_value.client.return_value = client
-                self.assertIn("5 create, 0 replace", preview_target(plan))
+                output, unknown = preview_target(plan)
+                self.assertIn("5 create, 0 replace, 0 unknown", output)
+                self.assertEqual(unknown, 0)
             stub.assert_no_pending_responses()
 
     def test_diff_rejects_incomplete_inventory_before_aws(self):
@@ -599,7 +643,7 @@ class MigrationTests(unittest.TestCase):
         with patch("quicksight_migration.preview.connect") as connect:
             for inventory in ([], ["unknown/id.json"], ["refreshSchedule/orphan.json"]):
                 with self.subTest(inventory=inventory), self.assertRaises(MigrationError):
-                    preview_target({**plan, "planned_assets": inventory})
+                    preview_target({**plan, "planned_assets": inventory}, require_complete=True)
             connect.assert_not_called()
 
     def test_plan_inventory_lists_bundled_dependencies(self):

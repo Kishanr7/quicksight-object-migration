@@ -312,7 +312,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.drift == "manifest":
                 location["Bucket"] = DEV
             return self.respond({"DataSource": {
-                "Arn": arn("datasource", asset_id, TARGET), "Type": "S3",
+                "Arn": arn("datasource", asset_id, TARGET),
+                "Type": "ATHENA" if self.server.drift == "source-type" else "S3",
                 "Status": "UPDATE_FAILED" if self.server.drift == "source" else "UPDATE_SUCCESSFUL",
                 "DataSourceParameters": {"S3Parameters": {
                     **params, "ManifestFileLocation": location,
@@ -444,8 +445,44 @@ class WireTests(unittest.TestCase):
         self.server.drift = "data-role"
         drifted = self.run_cli("diff", "--plan", self.plan).stdout
         self.assertIn(f"role: arn:aws:iam::{TARGET}:role/wrong -> {role}", drifted)
-        self.assertIn("0 create, 4 replace", after)
+        self.assertIn("type: S3 -> S3", after)
+        self.server.drift = "source-type"
+        changed = self.run_cli("diff", "--plan", self.plan).stdout
+        self.assertIn("type: ATHENA -> S3 (type mismatch)", changed)
+        self.assertIn("0 create, 4 replace, 0 unknown", after)
         self.assertEqual(len(self.server.calls("import")), 1)
+
+    def test_unresolved_inventory_warns_on_plan_and_diff_reports_other_assets(self):
+        for name, asset, reason in [
+            ("future/item", {}, "unknown asset type"),
+            ("refreshSchedule/night", {"dataSetId": "other"}, "belongs to dataset other, which is not in this plan"),
+            ("refreshSchedule/night", {}, "names no dataset"),
+        ]:
+            with self.subTest(name=name, reason=reason):
+                assets = fixture_assets()
+                assets[name] = asset
+                self.prepare(assets=assets)
+                self.bundle.write_bytes(self.server.bundle)
+                self.plan_bundle()
+                offline = json.loads(self.plan.read_text())
+                self.plan.unlink()
+                result = self.plan_bundle(offline=False)
+                self.assertEqual(len(result.stderr.splitlines()), 1)
+                self.assertIn("Target preview skipped:", result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("qs-migrate diff --plan", result.stderr)
+                online = json.loads(self.plan.read_text())
+                for saved in (online, offline):
+                    digest = saved.pop("plan_id")
+                    self.assertEqual(digest, plan_digest(saved))
+                    del saved["nonce"], saved["created_at"]
+                self.assertEqual(online, offline)
+                result = self.run_cli("diff", "--plan", self.plan, fail="")
+                self.assertIn(f"UNKNOWN {name}.json:", result.stdout)
+                self.assertIn(reason, result.stdout)
+                self.assertIn("CREATE  dashboard/operations", result.stdout)
+                self.assertIn("4 create, 0 replace, 1 unknown", result.stdout)
+                self.plan.unlink()
 
     def test_diff_access_denied_is_not_a_create(self):
         self.prepare()
@@ -459,7 +496,7 @@ class WireTests(unittest.TestCase):
         self.settings["target"]["profile"] = "absent"
         self.prepare()
         self.bundle.write_bytes(self.server.bundle)
-        self.assertIn("preview unavailable offline", self.plan_bundle(offline=False).stdout)
+        self.assertIn("Target preview skipped:", self.plan_bundle(offline=False).stderr)
         self.assertTrue(self.plan.exists())
         self.assertFalse(self.server.operations)
 

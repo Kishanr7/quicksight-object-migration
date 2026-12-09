@@ -9,7 +9,9 @@ to verify its S3 manifest bindings.
 
 Requires Python 3.10 or newer. The wheel installs the AWS SDK and includes
 the offline bundle checks from qs-preflight. Export, apply, and
-verify use the AWS credential chain or named profiles. Plan works offline.
+verify use the AWS credential chain or named profiles. Plan needs no AWS access.
+It attempts a read-only preview with target credentials after saving the plan.
+Use `plan --offline` to skip this attempt.
 
 ```sh
 python -m pip install quicksight-object-migration
@@ -58,12 +60,18 @@ S3 manifest and role values. An unspecified planned role means the import
 supplies no explicit role override. The counts describe the target at the time
 of the check. Rerun diff just before approval if the target may have changed.
 
-Planning automatically displays this preview when the target is reachable with
-credentials. Use `plan --offline` to skip credential lookup and all AWS calls.
-The standalone diff needs STS and target Describe permissions. Only an AWS
-resource-not-found response counts as CREATE. Other service errors stop the
-preview. Plans without an inventory must be regenerated. Refresh schedules
-require a parent dataset ID in the plan for their compound lookup.
+Plan needs no AWS access. It saves the plan, prints its summary, then attempts
+a read-only preview with target credentials. A preview failure prints a warning
+and planning still succeeds. Use `plan --offline` to skip credential lookup and
+all AWS calls.
+
+Standalone `diff` requires target STS and Describe access. Only a resource-not-found
+response counts as CREATE. Credential, identity and service errors fail the command.
+An unsupported inventory entry is reported as UNKNOWN alongside the results for
+other assets. Any UNKNOWN makes diff exit nonzero. For existing data sources,
+diff shows the current type and flags a mismatch with the planned S3 type.
+Refresh schedule lookup assumes `refreshSchedule/<id>.json` files containing
+`dataSetId` or `dataSetArn`. This assumption still needs checking against a real export.
 
 ### Set up the approval roles
 
