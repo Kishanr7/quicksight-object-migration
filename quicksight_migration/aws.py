@@ -18,6 +18,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
+from .refresh import refresh_datasets
 from .preflight import load_bundle
 
 from .approval import (
@@ -311,7 +312,7 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
     return verify_deployment(reader, target, plan, permissions)
 
 
-def verify_bindings(client, target, expected, *, roles=None, athena_tables=None):
+def verify_bindings(client, target, expected, *, roles=None, athena_tables=None, refresh_inputs=None):
     account = {"AwsAccountId": target.account_id}
     datasets = {}
     sources = {}
@@ -331,6 +332,9 @@ def verify_bindings(client, target, expected, *, roles=None, athena_tables=None)
                     if not matches:
                         failures.append(f"dataset {dataset_id} Athena query differs (current -> planned): {difference}")
             datasets[dataset_id] = dataset_links(data, target, live=True)
+            if refresh_inputs is not None:
+                parents, _ = datasets[dataset_id]
+                refresh_inputs[dataset_id] = (data.get("ImportMode"), parents)
         return datasets[dataset_id]
 
     for dashboard_id, bindings in sorted(expected.items()):
@@ -399,13 +403,22 @@ def verify_permissions(client, target, rules):
         raise MigrationError("permission verification failed: " + "; ".join(failures))
 
 
-def verify_plan(plan):
+def verify_plan(plan, *, refresh=False, timeout=900, interval=5, attempt=1, on_verified=None):
     target = Environment.parse(plan["target"], "target")
     permissions = permission_rules(plan, target)
-    return verify_deployment(quicksight_reader(connect(target)), target, plan, permissions)
+    session = connect(target)
+    reader = quicksight_reader(session)
+    refresh_inputs = {} if refresh else None
+    checked = verify_deployment(reader, target, plan, permissions, refresh_inputs=refresh_inputs)
+    if on_verified is not None:
+        on_verified(plan, checked)
+    if refresh:
+        refresh_datasets(reader, quicksight(session), target.account_id, plan["plan_id"], refresh_inputs,
+                         timeout, interval, attempt)
+    return checked
 
 
-def verify_deployment(client, target, plan, permissions):
+def verify_deployment(client, target, plan, permissions, *, refresh_inputs=None):
     roles = {}
     for override in plan["override_parameters"]["DataSources"]:
         parameters = override["DataSourceParameters"]
@@ -413,6 +426,6 @@ def verify_deployment(client, target, plan, permissions):
         if "RoleArn" in connection:
             roles[override["DataSourceId"]] = connection["RoleArn"]
     checked = verify_bindings(client, target, plan["expected_bindings"], roles=roles,
-                              athena_tables=plan.get("athena_tables"))
+                              athena_tables=plan.get("athena_tables"), refresh_inputs=refresh_inputs)
     verify_permissions(client, target, permissions)
     return checked

@@ -60,12 +60,24 @@ def parser():
     apply.add_argument("--approval", type=Path, help="detached signed approval")
     apply.add_argument("--trusted-key-arn", help="full KMS key ARN from protected deployment settings")
     apply.add_argument("--unsigned-plan-id", help="reviewed plan ID for an explicitly unsigned deployment")
-    verify = commands.add_parser("verify", help="read back the target without modifying AWS")
+    verify = commands.add_parser("verify", help="verify the target and optionally refresh SPICE datasets")
     verify.add_argument("--plan", required=True, type=Path)
-    for command in (export, apply):
+    verify.add_argument("--refresh", action="store_true", help="start or resume a full refresh of verified SPICE datasets")
+    verify.add_argument("--refresh-attempt", type=int, help="positive ingestion attempt number with --refresh (default: 1)")
+    for command in (export, apply, verify):
         command.add_argument("--timeout", type=positive_seconds, default=900)
         command.add_argument("--poll-interval", type=positive_seconds, default=5)
     return root
+
+
+def print_verified(plan, checked):
+    has_athena = any(binding.get("type") == "athena"
+                     for bindings in plan["expected_bindings"].values() for binding in bindings)
+    label = "data source" if has_athena else "S3 manifest"
+    print(f"Verified {checked} {label} binding(s).")
+    if "override_permissions" in plan:
+        print("Verified the approved QuickSight permission overrides.")
+    sys.stdout.flush()
 
 
 def main(argv=None):
@@ -133,6 +145,11 @@ def main(argv=None):
                 stream.write("\n")
             print(f"Signed plan {plan['plan_id']}: {args.output}")
         else:
+            if args.command == "verify" and args.refresh_attempt is not None:
+                if not args.refresh:
+                    raise ValueError("--refresh-attempt requires --refresh")
+                if args.refresh_attempt < 1:
+                    raise ValueError("--refresh-attempt must be a positive integer")
             plan = load_plan(args.plan)
             if args.command == "apply":
                 checked = apply_plan(
@@ -140,14 +157,10 @@ def main(argv=None):
                     approval=read_approval(args.approval) if args.approval is not None else None,
                     trusted_key=args.trusted_key_arn, unsigned_plan_id=args.unsigned_plan_id,
                 )
+                print_verified(plan, checked)
             else:
-                checked = verify_plan(plan)
-            has_athena = any(binding.get("type") == "athena"
-                             for bindings in plan["expected_bindings"].values() for binding in bindings)
-            label = "data source" if has_athena else "S3 manifest"
-            print(f"Verified {checked} {label} binding(s).")
-            if "override_permissions" in plan:
-                print("Verified the approved QuickSight permission overrides.")
+                verify_plan(plan, refresh=args.refresh, timeout=args.timeout, interval=args.poll_interval,
+                            attempt=args.refresh_attempt or 1, on_verified=print_verified)
     except ClientError as exc:
         print(f"qs-migrate: AWS {exc.operation_name}: {exc.response['Error']['Code']}", file=sys.stderr)
         return 1

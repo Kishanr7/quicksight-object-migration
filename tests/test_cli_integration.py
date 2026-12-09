@@ -70,6 +70,9 @@ class Sandbox(ThreadingHTTPServer):
         self.bundle = b""
         self.exports = {}
         self.imports = {}
+        self.ingestions = {}
+        self.ingestion_status = "COMPLETED"
+        self.import_modes = {"base": "SPICE", "sales": "DIRECT_QUERY"}
         self.objects = {}
         self.operations = []
         self.outcomes = ["SUCCESSFUL"]
@@ -193,6 +196,18 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         path = urlsplit(self.path).path
+        ingestion = re.fullmatch(rf"/accounts/{TARGET}/data-sets/([^/]+)/ingestions/([^/]+)", path)
+        if ingestion and self.role_key() == TARGET_KEY:
+            key = ingestion.groups()
+            self.server.operations.append(("create-ingestion", key))
+            if key in self.server.ingestions:
+                return self.error("ResourceExistsException", 409)
+            if json.loads(self.read_body()) != {"IngestionType": "FULL_REFRESH"}:
+                return self.error("InvalidParameterValueException", 400)
+            self.server.ingestions[key] = {
+                "IngestionId": key[1], "CreatedTime": 1, "Arn": arn("dataset", f"{key[0]}/ingestion/{key[1]}", TARGET)
+            }
+            return self.respond({"IngestionId": key[1], "IngestionStatus": "INITIALIZED"}, 201)
         if self.role_key() != TARGET_KEY or not path.startswith(f"/{STAGING_BUCKET}/qs-migrate/"):
             return self.error("AccessDenied", 403)
         if self.headers.get("x-amz-expected-bucket-owner") != TARGET or self.headers.get("If-None-Match") != "*":
@@ -281,6 +296,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.outcomes.pop(0)
             return self.respond({"JobStatus": status})
         asset_id, _, suffix = asset_id.partition("/")
+        if resource == "data-sets" and suffix.startswith("ingestions/"):
+            key = (asset_id, suffix.split("/", 1)[1])
+            self.server.operations.append(("describe-ingestion", key))
+            if key not in self.server.ingestions:
+                return self.error("ResourceNotFoundException", 404)
+            result = dict(self.server.ingestions[key], IngestionStatus=self.server.ingestion_status)
+            result["RowInfo"] = {"RowsIngested": 73, "RowsDropped": 2, "TotalRowsInDataset": 73}
+            if result["IngestionStatus"] == "FAILED":
+                result["ErrorInfo"] = {"Type": "DATA_SOURCE_FAILURE", "Message": "Source read failed"}
+            return self.respond({"Ingestion": result})
         if required_prefix and not asset_id.startswith(required_prefix):
             return self.error("AccessDeniedException", 403)
         if resource not in SANDBOX_RESOURCES:
@@ -305,7 +330,8 @@ class Handler(BaseHTTPRequestHandler):
             }
             return self.respond({"Dashboard": {"Arn": arn("dashboard", asset_id, TARGET), "Version": version}})
         if resource == "data-sets":
-            data = {"Arn": arn("dataset", asset_id, TARGET)}
+            data = {"Arn": arn("dataset", asset_id, TARGET),
+                    "ImportMode": self.server.import_modes.get(asset_id.removeprefix(prefix))}
             if asset_id == prefix + "sales":
                 data["LogicalTableMap"] = {"child": {"Source": {"DataSetArn": arn("dataset", prefix + "base", TARGET)}}}
             elif self.server.drift != "missing-path":
@@ -576,6 +602,83 @@ class WireTests(unittest.TestCase):
         self.sign()
         self.assertIn("Verified 1 S3 manifest binding", self.apply().stdout)
         self.assertIn("Verified 1 S3 manifest binding", self.run_cli("verify", "--plan", self.plan).stdout)
+
+    def test_refresh_resumes_after_timeout_and_skips_direct_query(self):
+        self.settings["prefix"] = "qa-"
+        self.prepare()
+        self.generate_plan()
+        self.apply()
+        args = ("--plan", self.plan, "--refresh", "--timeout", 1, "--poll-interval", 1)
+        self.run_cli("verify", "--plan", self.plan)
+        self.assertFalse(self.server.calls("describe-ingestion"))
+        self.server.ingestion_status = "RUNNING"
+        self.run_cli("verify", *args, fail="timed out")
+        key, = self.server.calls("create-ingestion")
+        self.assertEqual(key[0], "qa-base")
+        self.server.ingestion_status = "COMPLETED"
+        for _ in range(2):
+            result = self.run_cli("verify", *args)
+            self.assertIn(key[1], result.stdout)
+            self.assertIn("RowsIngested=73, RowsDropped=2, TotalRowsInDataset=73", result.stdout)
+        self.assertEqual(self.server.calls("create-ingestion"), [key])
+
+    def test_refresh_new_plan_gets_new_ids_and_finishes_parent_before_child(self):
+        self.prepare()
+        self.generate_plan()
+        self.apply()
+        self.server.import_modes["sales"] = "SPICE"
+        args = ("--plan", self.plan, "--refresh")
+        self.run_cli("verify", *args)
+        self.plan.unlink()
+        self.plan_bundle()
+        self.server.ingestion_status = "CANCELLED"
+        self.run_cli("verify", *args, fail="CANCELLED")
+        calls = self.server.calls("create-ingestion")
+        self.assertEqual([dataset for dataset, _ in calls], ["base", "sales", "base"])
+        self.assertEqual(len({ingestion for _, ingestion in calls}), 3)
+
+    def test_retry_failed_refresh_with_new_attempt(self):
+        self.settings["override_permissions"] = dashboard_access("operations", "prod-readers")
+        self.prepare()
+        self.generate_plan()
+        self.apply()
+        args = ("--plan", self.plan)
+        self.run_cli("verify", *args, "--refresh-attempt", 1, fail="requires --refresh")
+        self.run_cli("verify", *args, "--refresh", "--refresh-attempt", 0, fail="must be a positive integer")
+        self.assertFalse(self.server.calls("create-ingestion"))
+        self.server.ingestion_status = "FAILED"
+        for extra in ((), ("--refresh-attempt", 1)):
+            failed = self.run_cli("verify", *args, "--refresh", *extra, fail="FAILED")
+            self.assertIn("to refresh again, rerun with --refresh-attempt 2", failed.stdout)
+            self.assertLess(failed.stdout.index("Verified 1"), failed.stdout.index("Dataset base"))
+            self.assertLess(failed.stdout.index("Verified the approved QuickSight permission"), failed.stdout.index("Dataset base"))
+        self.server.ingestion_status = "COMPLETED"
+        self.run_cli("verify", *args, "--refresh", "--refresh-attempt", 2)
+        repeated = self.run_cli("verify", *args, "--refresh", "--refresh-attempt", 2)
+        self.assertIn("to refresh again, rerun with --refresh-attempt 3", repeated.stdout)
+        plan_id = json.loads(self.plan.read_text())["plan_id"]
+        expected = [("base", "qsm-" + hashlib.sha256(f"{plan_id}/base/{n}".encode()).hexdigest()) for n in (1, 2)]
+        self.assertEqual(self.server.calls("create-ingestion"), expected)
+
+    def test_refresh_requires_verified_target_and_reports_parent_failure(self):
+        self.prepare()
+        self.generate_plan()
+        self.apply()
+        args = ("--plan", self.plan, "--refresh")
+        self.server.import_modes["sales"] = "SPICE"
+        self.server.drift = "manifest"
+        self.run_cli("verify", *args, fail="verification failed")
+        self.assertFalse(self.server.calls("create-ingestion"))
+        self.server.drift = None
+        self.server.ingestion_status = "FAILED"
+        for _ in range(2):
+            result = self.run_cli("verify", *args, fail="DATA_SOURCE_FAILURE Source read failed")
+            self.assertIn("FAILED; RowsIngested=73", result.stderr)
+        key, = self.server.calls("create-ingestion")
+        self.assertEqual(key[0], "base")
+        self.server.import_modes = {"sales": "DIRECT_QUERY", "base": "DIRECT_QUERY"}
+        self.assertIn("No SPICE datasets", self.run_cli("verify", *args).stdout)
+        self.assertEqual(self.server.calls("create-ingestion"), [key])
 
     def test_online_plan_and_diff_preview_prefixed_assets(self):
         self.settings["prefix"] = "qa-"

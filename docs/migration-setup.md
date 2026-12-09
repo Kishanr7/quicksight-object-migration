@@ -186,6 +186,28 @@ Run the production plan after QA passes. Re-exporting the QA asset changes the
 source IDs to `qa-*`. The AWS import prefix is additive, so promoting that new
 export with `prod-` would produce `prod-qa-*` IDs.
 
+## Refresh SPICE data
+
+For a post-deployment full refresh, grant the target verification identity
+`quicksight:DescribeIngestion`, `quicksight:CreateIngestion` and `quicksight:ListIngestions` on the intended
+datasets. Run `qs-migrate verify --plan qa.plan.json --refresh`. Ordinary verify
+and apply do not call ingestion APIs. The optional refresh consumes the AWS
+manual refresh quota for each new ingestion.
+[AWS CreateIngestion reference](https://docs.aws.amazon.com/quicksight/latest/APIReference/API_CreateIngestion.html)
+
+The CLI verifies the target first, reads each dataset's live import mode, and
+refreshes SPICE parents before children. It stops on the first failure and
+reports the dataset, ingestion ID, available row counts and AWS error details.
+Missing row counts are reported as unavailable. Use `--timeout` (default 900
+seconds per dataset) and `--poll-interval` (default 5 seconds) when waiting.
+A timeout leaves an active AWS ingestion running. Rerun with the same plan and
+attempt number to resume or report its terminal result. Attempt 1 is the default.
+Use `verify --plan qa.plan.json --refresh --refresh-attempt 2` for a new full
+refresh. After re-applying the same plan, choose a new attempt before refreshing
+its data again. If another ingestion holds the dataset, the CLI looks for an
+active ingestion on the newest page, waits within the original deadline, and
+tries once more. A quota or throttling error can be retried with the same attempt.
+
 ## Live sandbox acceptance
 
 Use an S3-backed test dashboard with harmless data and two QuickSight-enabled
