@@ -55,7 +55,7 @@ def sql_override(source_id, binding, target, engine=None, *, archived=False):
     if "workgroup_name" in binding and binding["host"] != workgroup_host(binding["workgroup_name"], target):
         raise ValueError("workgroup_name must match the canonical target Redshift Serverless host")
     scope = rf"{re.escape(target.region)}:{target.account_id}"
-    partition = "aws-cn" if target.region.startswith("cn-") else "aws-us-gov" if target.region.startswith("us-gov-") else "aws"
+    partition = target.partition
     matches("secret_arn", rf"arn:{partition}:secretsmanager:{scope}:secret:[A-Za-z0-9/_+=.@-]+")
     params = {field: binding[key] for key, field in FIELDS.items() if key in binding}
     result = {"DataSourceId": source_id, "DataSourceParameters": {SQL_PARAMETERS[kind]: params},
@@ -101,7 +101,7 @@ def connection_comparisons(engine, override, live):
             yield key, actual.get(key), expected.get(key)
 
 
-def archived_sql_override(source_id, source, target):
+def archived_sql_override(source_id, source, target, recorded=None):
     outer = source.get("dataSourceParameters", {})
     if not isinstance(outer, dict) or len(outer) != 1:
         raise ValueError("expected one archived SQL parameter shape")
@@ -119,13 +119,27 @@ def archived_sql_override(source_id, source, target):
     if not isinstance(creds, dict) or set(creds) - {"secretArn"}:
         raise ValueError("only secret ARN credentials can be restored")
     secret = source.get("secretArn") or creds.get("secretArn")
-    if not secret or creds.get("secretArn", secret) != secret:
+    if creds.get("secretArn", secret) != secret or (recorded is None and not secret):
         raise ValueError("missing or inconsistent archived secret ARN")
     properties = source.get("vpcConnectionProperties")
     vpc = properties.get("vpcConnectionArn") if isinstance(properties, dict) else None
-    if not vpc:
-        raise ValueError("missing archived VPC connection ARN")
-    binding.update(secret_arn=secret, vpc_connection_arn=vpc)
+    if recorded is None:
+        if not vpc:
+            raise ValueError("missing archived VPC connection ARN")
+    else:
+        if properties is not None and not isinstance(properties, dict):
+            raise ValueError("invalid archived VPC connection properties")
+        if secret and recorded["secret_arn"] and secret != recorded["secret_arn"]:
+            raise ValueError("archived and live secret ARNs differ")
+        if vpc and recorded["vpc_connection_arn"] and vpc != recorded["vpc_connection_arn"]:
+            raise ValueError("archived and live VPC connection ARNs differ")
+        secret = secret or recorded["secret_arn"]
+        vpc = vpc or recorded["vpc_connection_arn"]
+        if not secret:
+            raise ValueError(f"data source {source_id} has no secret ARN; it can't be restored by this tool")
+    binding["secret_arn"] = secret
+    if vpc:
+        binding["vpc_connection_arn"] = vpc
     if kind == "redshift" and "cluster_id" not in binding:
         host = binding.get("host")
         if not isinstance(host, str):

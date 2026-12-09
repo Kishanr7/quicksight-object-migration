@@ -217,10 +217,14 @@ def import_source(bundle, plan, session, target):
     return {"S3Uri": f"s3://{bucket}/{key}"}
 
 
-def check_plan_bundle(bundle, plan, now):
+def check_plan_window(plan, now):
     age = now - plan["created_at"]
     if not -60 <= age < MAX_PLAN_AGE:
         raise MigrationError("plan timestamp is outside the safe import window; generate a fresh plan")
+
+
+def check_plan_bundle(bundle, plan, now):
+    check_plan_window(plan, now)
     if bundle_digest(bundle) != plan["bundle_sha256"]:
         raise MigrationError("bundle changed after planning")
     if "restore" in plan:
@@ -243,29 +247,28 @@ def check_plan_bundle(bundle, plan, now):
     if "planned_assets" in plan and sorted(plan["planned_assets"]) != inventory:
         raise MigrationError("reviewed asset inventory differs from the bundle; regenerate the plan")
 
-    if plan.get("analysis_ids"):
-        assets = load_bundle(bundle)
-        source = Environment.parse(plan["source"], "source")
-        reviewed = plan["expected_bindings"]
-        found = set()
-        links = {}
+    assets = load_bundle(bundle)
+    source = Environment.parse(plan["source"], "source")
+    reviewed = plan["expected_bindings"]
+    found = set()
+    links = {}
 
-        def archived_links(dataset_id):
-            if dataset_id not in links:
-                links[dataset_id] = dataset_links(assets["dataset"][dataset_id], source)
-            return links[dataset_id]
+    def archived_links(dataset_id):
+        if dataset_id not in links:
+            links[dataset_id] = dataset_links(assets["dataset"][dataset_id], source)
+        return links[dataset_id]
 
-        for kind, asset_id, asset in promotion_roots(assets):
-            key = ("analysis/" if kind == "analysis" else "") + prefix + asset_id
-            found.add(key)
-            roots = [resource_id(arn, "dataset", source) for arn in references(asset, "dataSetArn")]
-            paths = walk_paths(roots, archived_links)
-            archived = {tuple(prefix + node for node in path) for path in paths}
-            bindings = reviewed.get(key, [])
-            if not bindings or len(bindings) != len(archived) or archived != {tuple(b["path"]) for b in bindings}:
-                raise MigrationError(f"{kind} {asset_id}: reviewed dataset paths differ from the bundle")
-        if found != reviewed.keys():
-            raise MigrationError("reviewed dashboard or analysis is missing from the bundle")
+    for kind, asset_id, asset in promotion_roots(assets):
+        key = ("analysis/" if kind == "analysis" else "") + prefix + asset_id
+        found.add(key)
+        roots = [resource_id(arn, "dataset", source) for arn in references(asset, "dataSetArn")]
+        paths = walk_paths(roots, archived_links)
+        archived = {tuple(prefix + node for node in path) for path in paths}
+        bindings = reviewed.get(key, [])
+        if not bindings or len(bindings) != len(archived) or archived != {tuple(b["path"]) for b in bindings}:
+            raise MigrationError(f"{kind} {asset_id}: reviewed dataset paths differ from the bundle")
+    if found != reviewed.keys():
+        raise MigrationError("reviewed dashboard or analysis is missing from the bundle")
 
 
 def sign_plan(bundle, plan, key_arn, profile, validity):
@@ -352,9 +355,11 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
             overrides = {"OverridePermissions": plan["override_permissions"]} if "override_permissions" in plan else {}
             if claims is not None:
                 check_approval_window(claims)
+            check_plan_window(plan, int(time.time()))
             source = import_source(bundle, plan, session, target)
             if claims is not None:
                 check_approval_window(claims)
+            check_plan_window(plan, int(time.time()))
             client.start_asset_bundle_import_job(
                 **request, AssetBundleImportSource=source,
                 OverrideParameters=plan["override_parameters"], FailureAction="ROLLBACK", **overrides,
@@ -375,7 +380,7 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
                              f"inspect the target, then rerun {hint}") from exc
 
 
-def verify_bindings(client, target, expected, *, roles=None, athena_tables=None, sql_overrides=None, refresh_inputs=None):
+def verify_bindings(client, target, expected, *, roles=None, secrets=None, athena_tables=None, sql_overrides=None, refresh_inputs=None):
     account = {"AwsAccountId": target.account_id}
     datasets = {}
     sources = {}
@@ -450,6 +455,8 @@ def verify_bindings(client, target, expected, *, roles=None, athena_tables=None,
             params = data.get("DataSourceParameters", {}).get(SOURCE_PARAMETERS[engine], {})
             if roles and source_id in roles and params.get("RoleArn") != roles[source_id]:
                 raise MigrationError(f"{label}: {engine} access role differs from the plan")
+            if secrets and source_id in secrets and data.get("SecretArn") != secrets[source_id]:
+                failures.append(f"{label}: secret ARN differs from the plan")
             actual = source_destination(engine, params)
             destination = binding["work_group"] if engine == "ATHENA" else binding["manifest"]
             if actual != destination:
@@ -515,16 +522,19 @@ def verify_deployment(client, target, plan, permissions, *, refresh_inputs=None,
         from .backup import verify_restore
         return verify_restore(client, target, plan, refresh_inputs, allow_extra_grants=allow_extra_grants)
     roles = {}
+    secrets = {}
     sql_overrides = {}
     for override in plan["override_parameters"]["DataSources"]:
         if override["DataSourceId"] in plan.get("sql_types", {}):
             sql_overrides[override["DataSourceId"]] = override
             continue
+        if "Credentials" in override:
+            secrets[override["DataSourceId"]] = override["Credentials"]["SecretArn"]
         parameters = override["DataSourceParameters"]
         connection = parameters[SOURCE_PARAMETERS[planned_source_type(parameters)]]
         if "RoleArn" in connection:
             roles[override["DataSourceId"]] = connection["RoleArn"]
-    checked = verify_bindings(client, target, plan["expected_bindings"], roles=roles,
+    checked = verify_bindings(client, target, plan["expected_bindings"], roles=roles, secrets=secrets,
                               athena_tables=plan.get("sql_tables", plan.get("athena_tables")),
                               sql_overrides=sql_overrides, refresh_inputs=refresh_inputs)
     verify_permissions(client, target, permissions)

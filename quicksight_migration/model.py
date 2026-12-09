@@ -6,6 +6,10 @@ import re
 import secrets
 import time
 from dataclasses import dataclass
+from functools import lru_cache
+
+from botocore.loaders import Loader
+from botocore.regions import EndpointResolver
 
 from .sql import SQL_ENGINES, SQL_PARAMETERS, sql_override
 from .preflight import check_bundle, load_bundle, open_bundle, promotion_roots, references, unique_fields
@@ -61,6 +65,12 @@ def identifier(value, label):
     return value
 
 
+@lru_cache(maxsize=64)
+def region_partition(region):
+    # Use the installed SDK metadata without loading profiles or credentials during offline planning.
+    return EndpointResolver(Loader().load_data("endpoints")).get_partition_for_region(region)
+
+
 @dataclass(frozen=True)
 class Environment:
     account_id: str
@@ -87,6 +97,10 @@ class Environment:
 
     def key(self):
         return self.account_id, self.region
+
+    @property
+    def partition(self):
+        return region_partition(self.region)
 
     @property
     def principal_region(self):
@@ -210,11 +224,11 @@ def config_from(path):
         for field, service in (("role_arn", "iam"), ("secret_arn", "secretsmanager")):
             if field in fields:
                 role = text(fields[field], field).split(":", 5)
-                if len(role) != 6 or role[0] != "arn" or role[2] != service or role[4] != target.account_id:
+                if len(role) != 6 or role[:3] != ["arn", target.partition, service] or role[4] != target.account_id:
                     raise MigrationError(f"{field} for {source_id} must belong to the target account")
-                if field == "role_arn" and (role[3] or not role[5].startswith("role/")):
+                if field == "role_arn" and (role[3] or not re.fullmatch(r"role/(?:[^/]+/)*[A-Za-z0-9_+=,.@-]+", role[5])):
                     raise MigrationError(f"{field} for {source_id} must be an IAM role ARN")
-                if field == "secret_arn" and not role[5].startswith("secret:"):
+                if field == "secret_arn" and (not role[3] or not re.fullmatch(r"secret:[A-Za-z0-9/_+=.@-]+", role[5])):
                     raise MigrationError(f"{field} for {source_id} must be a Secrets Manager secret ARN")
     if "sql_custom_sql" in config and (config["sql_custom_sql"] != "reviewed" or
             not any(b.get("type") in SQL_PARAMETERS for b in bindings.values())):
@@ -239,7 +253,7 @@ def resource_id(arn, kind, environment):
     if not isinstance(arn, str):
         raise MigrationError(f"expected a QuickSight {kind} ARN")
     parts = arn.split(":", 5)
-    if len(parts) != 6 or parts[0] != "arn" or parts[2:5] != [
+    if len(parts) != 6 or parts[:2] != ["arn", environment.partition] or parts[2:5] != [
         "quicksight", environment.region, environment.account_id
     ]:
         raise MigrationError(f"{kind} ARN does not belong to {environment.account_id}/{environment.region}")
@@ -393,8 +407,9 @@ def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", sche
                 raise MigrationError(
                     f"bundle contains a nested file {name}; expected QuickSight JSON files named <type>/<id>.json"
                 )
-            if name.lower().startswith("analysis/") and not name.startswith("analysis/"):
-                raise MigrationError(f"{name}: expected analysis/<id>.json")
+            kind = name.partition("/")[0]
+            if kind.lower() in {"analysis", "dashboard", "dataset", "datasource"} and kind != kind.lower():
+                raise MigrationError(f"{name}: expected {kind.lower()}/<id>.json")
             if name.startswith("dataset/"):
                 dataset_entries.add(name.removeprefix("dataset/").removesuffix(".json"))
             with archive.open(member) as stream:
@@ -445,7 +460,7 @@ def permission_grants(value, target, *, kind=None):
         raise MigrationError("analysis permission rule contains actions that cannot be granted on an analysis")
     for principal in principals:
         parts = principal.split(":", 5) if isinstance(principal, str) else []
-        if (len(parts) != 6 or parts[0] != "arn"
+        if (len(parts) != 6 or parts[:2] != ["arn", target.partition]
                 or parts[2:5] != ["quicksight", target.principal_region, target.account_id]
                 or not re.fullmatch(r"(?:user|group)/[^/]+/.+|namespace/[^/]+", parts[5])
                 or "*" in principal):

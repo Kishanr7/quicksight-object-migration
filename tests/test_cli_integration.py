@@ -473,6 +473,12 @@ class Handler(BaseHTTPRequestHandler):
                     result.pop("VpcConnectionProperties", None)
                 return self.respond({"DataSource": result})
             params = connections[asset_id]["S3Parameters"]
+            entry = next(e for e in latest["DataSources"] if e["DataSourceId"] == asset_id)
+            credentials = entry.get("Credentials", {}).copy()
+            if self.server.drift == "wrong-s3-secret":
+                credentials["SecretArn"] += "-other"
+            elif self.server.drift == "missing-s3-secret":
+                credentials.clear()
             location = params["ManifestFileLocation"].copy()
             if self.server.drift == "restore-manifest":
                 location["Bucket"] = PROD
@@ -480,6 +486,7 @@ class Handler(BaseHTTPRequestHandler):
                 location["Bucket"] = DEV
             return self.respond({"DataSource": {
                 "Arn": arn("datasource", asset_id, TARGET),
+                **credentials,
                 "Type": "ATHENA" if self.server.drift == "source-type" else "S3",
                 "Status": "UPDATE_FAILED" if self.server.drift == "source" else "UPDATE_SUCCESSFUL",
                 "DataSourceParameters": {"S3Parameters": {
@@ -1043,32 +1050,90 @@ class WireTests(unittest.TestCase):
             self.assertIn(" -> ", preview)
             self.assertIn("prior.orders", preview)
 
-    def test_redshift_backup_and_restore_uses_archived_connection(self):
+    def prepare_redshift_backup(self, *, secret=True, private=False, exported=None):
         self.prepare()
         self.generate_plan()
-        directory = self.root / "snapshots"
-        secret = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:previous-AbCdEf"
-        source = {"type": "REDSHIFT", "dataSourceId": "sales", "secretArn": secret,
-                  "vpcConnectionProperties": {"vpcConnectionArn": arn("vpcConnection", "original", TARGET)},
+        source = {"type": "REDSHIFT", "dataSourceId": "sales",
                   "dataSourceParameters": {"redshiftParameters": {"clusterId": "original", "host": "old.example.com",
                                                                    "port": 5439, "database": "old"}}}
-        self.server.preexisting["data-sources", "sales"] = {"DataSource": {"Arn": arn("datasource", "sales", TARGET)}}
+        source.update(exported or {})
+        live = {"Arn": arn("datasource", "sales", TARGET), "Type": "REDSHIFT"}
+        if secret:
+            live["SecretArn"] = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:previous-AbCdEf"
+        if private:
+            live["VpcConnectionProperties"] = {"VpcConnectionArn": arn("vpcConnection", "original", TARGET)}
+        self.server.preexisting["data-sources", "sales"] = {"DataSource": live}
         buffer = io.BytesIO()
         with ZipFile(buffer, "w") as archive:
             archive.writestr("datasource/sales.json", json.dumps(source))
         self.server.backup_bundle = buffer.getvalue()
+        return self.root / "snapshots", live
+
+    def check_redshift_restore(self, private):
+        directory, live = self.prepare_redshift_backup(private=private)
         self.apply("--backup", directory)
         self.bundle, = directory.glob("*.qs")
+        metadata = json.loads(self.bundle.with_suffix(".json").read_text())
+        self.assertEqual(metadata["sql_connections"], {"datasource/sales": {
+            "secret_arn": live["SecretArn"],
+            "vpc_connection_arn": live.get("VpcConnectionProperties", {}).get("VpcConnectionArn")}})
         self.plan, self.approval = self.root / "rollback.json", self.root / "rollback.approval"
         summary = self.run_cli("restore-plan", "--backup", self.bundle, "--config", self.config, "--output", self.plan)
-        self.assertIn(secret, summary.stdout)
-        self.assertIn(arn("vpcConnection", "original", TARGET), summary.stdout)
+        shown_vpc = live.get("VpcConnectionProperties", {}).get("VpcConnectionArn", "(none)")
+        self.assertIn(f"VPC {shown_vpc} secret {live['SecretArn']}", summary.stdout)
         self.sign()
         self.apply()
         self.run_cli("verify", "--plan", self.plan)
         entry, = self.server.calls("import")[-1]["OverrideParameters"]["DataSources"]
-        self.assertEqual(entry["Credentials"]["SecretArn"], secret)
+        self.assertEqual(entry["Credentials"]["SecretArn"], live["SecretArn"])
+        self.assertEqual(entry.get("VpcConnectionProperties"), live.get("VpcConnectionProperties"))
         self.assertEqual(entry["DataSourceParameters"]["RedshiftParameters"]["ClusterId"], "original")
+
+    def test_redshift_backup_and_restore_public_endpoint(self):
+        self.check_redshift_restore(False)
+
+    def test_redshift_backup_and_restore_private_endpoint(self):
+        self.check_redshift_restore(True)
+
+    def test_restore_plan_loads_sql_backup_without_connection_metadata(self):
+        secret = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:previous-AbCdEf"
+        vpc = arn("vpcConnection", "original", TARGET)
+        directory, _ = self.prepare_redshift_backup(private=True, exported={
+            "secretArn": secret, "vpcConnectionProperties": {"vpcConnectionArn": vpc}})
+        self.apply("--backup", directory)
+        archive, = directory.glob("*.qs")
+        sidecar = archive.with_suffix(".json")
+        metadata = json.loads(sidecar.read_text())
+        del metadata["sql_connections"]
+        sidecar.write_text(json.dumps(metadata))
+        summary = self.run_cli("restore-plan", "--backup", archive, "--config", self.config,
+                               "--output", self.root / "old-restore.plan")
+        self.assertIn(f"VPC {vpc} secret {secret}", summary.stdout)
+
+    def test_redshift_backup_refuses_missing_secret(self):
+        directory, _ = self.prepare_redshift_backup(secret=False)
+        self.apply("--backup", directory, fail="data source sales has no secret ARN; it can't be restored by this tool")
+        self.assertFalse(self.server.calls("import"))
+        self.assertFalse(list(directory.glob("*.backup.*")))
+
+    def test_redshift_backup_refuses_conflicting_secret(self):
+        directory, _ = self.prepare_redshift_backup(exported={"credentials": {
+            "secretArn": f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:other"}})
+        self.apply("--backup", directory, fail="archived and live secret ARNs differ")
+        self.assertFalse(self.server.calls("import"))
+
+    def test_redshift_backup_reuse_detects_secret_and_vpc_changes(self):
+        directory, live = self.prepare_redshift_backup(private=True)
+        self.server.import_error = ("AccessDeniedException", 403)
+        self.apply("--backup", directory, fail="AccessDeniedException")
+        self.server.import_error = None
+        for key in ("SecretArn", "VpcConnectionProperties"):
+            with self.subTest(key=key):
+                original = live.pop(key)
+                self.apply("--backup", directory, fail="target changed since the backup")
+                live[key] = original
+        self.assertEqual(len(self.server.calls("import")), 1)
+        self.assertIn("Reusing backup", self.apply("--backup", directory).stdout)
 
     def test_mixed_athena_and_s3_promotion_and_drift(self):
         assets = fixture_assets()
@@ -1348,6 +1413,18 @@ class WireTests(unittest.TestCase):
         self.assertEqual(self.server.calls("data-sources-permissions"), ["prod-sales"] * 3)
         self.assertEqual(len(self.server.calls("kms-sign")), 1)
         self.assertEqual(len(self.server.calls("kms-verify")), 2)
+
+    def test_forward_s3_secret_is_verified_after_import(self):
+        self.settings["bindings"]["sales"]["secret_arn"] = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:sales"
+        self.prepare()
+        self.generate_plan()
+        self.server.drift = "missing-s3-secret"
+        self.apply(fail="secret ARN differs from the plan")
+        self.server.drift = "wrong-s3-secret"
+        self.run_cli("verify", "--plan", self.plan, fail="secret ARN differs from the plan")
+        self.server.drift = None
+        self.run_cli("verify", "--plan", self.plan)
+        self.assertEqual(len(self.server.calls("import")), 1)
 
     def test_same_account_promotes_one_dev_bundle_into_qa_and_prod(self):
         self.server.source_account = TARGET
