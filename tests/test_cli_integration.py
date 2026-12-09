@@ -17,7 +17,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from zipfile import ZipFile
 
 from quicksight_migration.model import plan_digest
@@ -78,6 +78,8 @@ class Sandbox(ThreadingHTTPServer):
         self.import_modes = {"base": "SPICE", "sales": "DIRECT_QUERY"}
         self.objects = {}
         self.operations = []
+        self.doctor_requests = None
+        self.simulation_decision = "allowed"
         self.outcomes = ["SUCCESSFUL"]
         self.import_error = None
         self.lost_start_response = False
@@ -96,6 +98,12 @@ class Sandbox(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def parse_request(self):
+        valid = super().parse_request()
+        if valid and self.server.doctor_requests is not None:
+            self.server.doctor_requests.append((self.command, urlsplit(self.path).path))
+        return valid
+
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format, *args):
@@ -159,7 +167,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/" and operation.startswith("TrentService."):
             return self.kms(operation, json.loads(self.read_body()))
         if path == "/" and account:
-            if b"Action=GetCallerIdentity" not in self.read_body():
+            body = self.read_body()
+            if b"Action=SimulatePrincipalPolicy" in body:
+                args = parse_qs(body.decode())
+                self.server.operations.append(("simulate", args))
+                if self.server.simulation_decision is None:
+                    return self.respond(b"<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>",
+                                        403, {"Content-Type": "text/xml"})
+                rows = "".join(f"<member><EvalActionName>{v[0]}</EvalActionName>"
+                               f"<EvalResourceName>{args['ResourceArns.member.1'][0]}</EvalResourceName>"
+                               f"<EvalDecision>{self.server.simulation_decision}</EvalDecision></member>"
+                               for k, v in args.items() if k.startswith("ActionNames.member."))
+                return self.respond(('<SimulatePrincipalPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/">'
+                                     "<SimulatePrincipalPolicyResult><EvaluationResults>" + rows +
+                                     "</EvaluationResults></SimulatePrincipalPolicyResult></SimulatePrincipalPolicyResponse>"
+                                     ).encode(), headers={"Content-Type": "text/xml"})
+            if b"Action=GetCallerIdentity" not in body:
                 return self.error("InvalidAction", 400)
             self.server.operations.append(("identity", account))
             return self.respond((
@@ -279,6 +302,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlsplit(self.path).path
+        if self.identity() and path in {f"/accounts/{self.identity()}/{resource}" for resource in
+                                        ("settings", "namespaces/default", "data-sources")}:
+            self.server.operations.append(("doctor-probe", path))
+            return self.respond({})
         if path == "/backup.qs":
             return self.respond(self.server.backup_bundle, headers={"Content-Type": "application/zip"})
         if path.startswith(f"/accounts/{TARGET}/asset-bundle-export-jobs/") and self.role_key() == TARGET_KEY:
@@ -723,6 +750,51 @@ class WireTests(unittest.TestCase):
         self.assertIn("Verified 1 S3 manifest binding", result.stdout)
         self.assertEqual(len(self.server.calls("import")), 1)
         self.assertFalse(self.server.calls("kms-verify"))
+
+    def test_doctor_full_report_only_uses_read_operations(self):
+        self.settings["approval"] = "none"
+        self.prepare()
+        self.server.doctor_requests = []
+        result = subprocess.run([self.executable, "doctor", "--config", str(self.config), "--json"],
+                                env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(set(report["summary"]), {"export", "plan", "apply", "verify", "refresh", "backup", "restore"})
+        self.assertEqual(set(report["summary"].values()), {"UNKNOWN"})
+        self.assertEqual(report["exit_code"], 2)
+        self.assertIn("likely allowed", report["notice"])
+        self.assertTrue(all(set(row) == {"status", "action", "resource", "step", "detail"} for row in report["checks"]))
+        self.assertEqual(set(name for name, _ in self.server.operations), {"identity", "simulate", "doctor-probe"})
+        self.assertEqual(set(self.server.calls("identity")), {SOURCE, TARGET})
+        posts = [request for request in self.server.doctor_requests if request[0] != "GET"]
+        self.assertEqual(posts, [("POST", "/")] * (len(self.server.calls("identity")) + len(self.server.calls("simulate"))))
+        self.assertTrue(all(path.endswith(("/settings", "/namespaces/default", "/data-sources"))
+                            for method, path in self.server.doctor_requests if method == "GET"))
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle()
+        exact = json.loads(self.run_cli("doctor", "--config", self.config, "--plan", self.plan,
+                                        "--step", "apply", "--json").stdout)
+        self.assertEqual(exact["summary"], {"apply": "OK"})
+        self.assertEqual(set(name for name, _ in self.server.operations), {"identity", "simulate", "doctor-probe"})
+        for decision, code, status in (("implicitDeny", 1, "DENIED"), ("explicitDeny", 1, "DENIED"),
+                                       (None, 2, "UNKNOWN")):
+            self.server.simulation_decision = decision
+            result = subprocess.run([self.executable, "doctor", "--config", str(self.config), "--step", "export", "--json"],
+                                    env=self.env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, code, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertEqual(report["summary"], {"export": status})
+            job = next(r for r in report["checks"] if r["action"] == "quicksight:StartAssetBundleExportJob")
+            self.assertEqual(job["status"], "UNKNOWN" if decision == "implicitDeny" else status)
+            self.assertIn(decision or "simulation unavailable", job["detail"])
+        self.settings["target"]["profile"] = "test-source"
+        self.prepare()
+        self.server.operations.clear()
+        result = subprocess.run([self.executable, "doctor", "--config", str(self.config), "--step", "apply", "--json"],
+                                env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["summary"], {"apply": "DENIED"})
+        self.assertEqual(self.server.operations, [("identity", SOURCE)])
 
     def test_mixed_sql_engines_plan_apply_diff_and_verify(self):
         self.settings["prefix"] = "prod-"
