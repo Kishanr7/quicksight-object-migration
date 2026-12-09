@@ -55,7 +55,7 @@ def sql_override(source_id, binding, target, engine=None, *, archived=False):
     if "workgroup_name" in binding and binding["host"] != workgroup_host(binding["workgroup_name"], target):
         raise ValueError("workgroup_name must match the canonical target Redshift Serverless host")
     scope = rf"{re.escape(target.region)}:{target.account_id}"
-    partition = "aws-cn" if target.region.startswith("cn-") else "aws-us-gov" if target.region.startswith("us-gov-") else "aws"
+    partition = target.partition
     matches("secret_arn", rf"arn:{partition}:secretsmanager:{scope}:secret:[A-Za-z0-9/_+=.@-]+")
     params = {field: binding[key] for key, field in FIELDS.items() if key in binding}
     result = {"DataSourceId": source_id, "DataSourceParameters": {SQL_PARAMETERS[kind]: params},

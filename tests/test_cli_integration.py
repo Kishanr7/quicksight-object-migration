@@ -473,6 +473,12 @@ class Handler(BaseHTTPRequestHandler):
                     result.pop("VpcConnectionProperties", None)
                 return self.respond({"DataSource": result})
             params = connections[asset_id]["S3Parameters"]
+            entry = next(e for e in latest["DataSources"] if e["DataSourceId"] == asset_id)
+            credentials = entry.get("Credentials", {}).copy()
+            if self.server.drift == "wrong-s3-secret":
+                credentials["SecretArn"] += "-other"
+            elif self.server.drift == "missing-s3-secret":
+                credentials.clear()
             location = params["ManifestFileLocation"].copy()
             if self.server.drift == "restore-manifest":
                 location["Bucket"] = PROD
@@ -480,6 +486,7 @@ class Handler(BaseHTTPRequestHandler):
                 location["Bucket"] = DEV
             return self.respond({"DataSource": {
                 "Arn": arn("datasource", asset_id, TARGET),
+                **credentials,
                 "Type": "ATHENA" if self.server.drift == "source-type" else "S3",
                 "Status": "UPDATE_FAILED" if self.server.drift == "source" else "UPDATE_SUCCESSFUL",
                 "DataSourceParameters": {"S3Parameters": {
@@ -1406,6 +1413,18 @@ class WireTests(unittest.TestCase):
         self.assertEqual(self.server.calls("data-sources-permissions"), ["prod-sales"] * 3)
         self.assertEqual(len(self.server.calls("kms-sign")), 1)
         self.assertEqual(len(self.server.calls("kms-verify")), 2)
+
+    def test_forward_s3_secret_is_verified_after_import(self):
+        self.settings["bindings"]["sales"]["secret_arn"] = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:sales"
+        self.prepare()
+        self.generate_plan()
+        self.server.drift = "missing-s3-secret"
+        self.apply(fail="secret ARN differs from the plan")
+        self.server.drift = "wrong-s3-secret"
+        self.run_cli("verify", "--plan", self.plan, fail="secret ARN differs from the plan")
+        self.server.drift = None
+        self.run_cli("verify", "--plan", self.plan)
+        self.assertEqual(len(self.server.calls("import")), 1)
 
     def test_same_account_promotes_one_dev_bundle_into_qa_and_prod(self):
         self.server.source_account = TARGET

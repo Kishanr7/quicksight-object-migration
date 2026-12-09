@@ -248,9 +248,9 @@ qs-migrate apply --plan restore.json --bundle BACKUP.backup.qs --approval restor
 
 ## Supported scope
 
-The tool handles S3, Athena, Redshift, PostgreSQL, MySQL and Aurora dashboards, including mixed-source dashboards, and their bundled dependencies
+The tool handles dashboards and analyses backed by S3, Athena, Redshift, PostgreSQL, MySQL and Aurora, including mixed-source assets and their bundled dependencies
 through the native Asset Bundle APIs. The planner rejects other data source
-types. Verification checks published bindings, configured roles, and explicit
+types. Verification checks published bindings, configured roles, explicitly planned secret ARNs, and explicit
 grants. S3 object contents, SPICE freshness, dashboard visuals, group membership,
 and inherited access need separate acceptance checks.
 

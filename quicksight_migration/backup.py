@@ -31,7 +31,7 @@ def asset_arn(response, label, target):
         parent, schedule = name.split("/")
         path = f"dataset/{parent}/refresh-schedule/{schedule}"
     parts = arn.split(":", 5) if isinstance(arn, str) else []
-    if (len(parts) != 6 or parts[0] != "arn" or parts[2:5] != ["quicksight", target.region, target.account_id]
+    if (len(parts) != 6 or parts[:2] != ["arn", target.partition] or parts[2:5] != ["quicksight", target.region, target.account_id]
             or parts[5].split("/", 1)[0].lower() != path.split("/", 1)[0].lower()
             or parts[5].partition("/")[2] != path.partition("/")[2]):
         raise MigrationError(f"{label}: target returned an unexpected asset ARN")

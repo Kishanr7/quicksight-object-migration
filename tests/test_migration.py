@@ -374,6 +374,28 @@ class MigrationTests(unittest.TestCase):
                 with self.assertRaisesRegex(MigrationError, "dashboard operations: reviewed dataset paths differ"):
                     check_plan_bundle(self.bundle, plan, plan["created_at"])
 
+    def test_dashboard_only_review_rejects_an_omitted_shared_root(self):
+        assets = fixture_assets()
+        extra = deepcopy(assets["dashboard/operations"])
+        extra["dashboardId"] = "second"
+        assets["dashboard/second"] = extra
+        self.write_bundle(assets)
+        self.config["dashboard_ids"].append("second")
+        self.write_config()
+        plan = self.plan()
+        del plan["expected_bindings"]["second"]
+        with self.assertRaisesRegex(MigrationError, "dashboard second: reviewed dataset paths differ"):
+            check_plan_bundle(self.bundle, plan, plan["created_at"])
+
+    def test_archive_rejects_mixed_case_core_asset_directories(self):
+        for kind in ("Dashboard", "dataSet", "dataSource"):
+            with self.subTest(kind=kind):
+                assets = fixture_assets()
+                assets[f"{kind}/extra"] = {}
+                self.write_bundle(assets)
+                with self.assertRaisesRegex(MigrationError, f"expected {kind.lower()}/"):
+                    self.plan()
+
     def test_verify_unhealthy_analysis_status(self):
         target = Environment(TARGET, REGION)
         client = aws_client("quicksight")
@@ -640,6 +662,53 @@ class MigrationTests(unittest.TestCase):
             with self.assertRaisesRegex(MigrationError, "approval has expired"):
                 apply_plan(self.bundle, plan, 1, 1, approval=approval, trusted_key=TRUSTED_KEY)
             stub.assert_no_pending_responses()
+
+    def test_unsigned_plan_expiring_during_staging_never_starts_import(self):
+        from quicksight_migration.aws import MAX_PLAN_AGE
+        plan = self.plan()
+        plan["approval"] = "none"
+        plan["plan_id"] = plan_digest({k: v for k, v in plan.items() if k != "plan_id"})
+        clock = [plan["created_at"] + MAX_PLAN_AGE - 1]
+        client = aws_client("quicksight")
+        session = Mock()
+        session.client.return_value = client
+
+        def stage(*args):
+            clock[0] += 1
+            return {"Body": b"fixture"}
+
+        with (Stubber(client) as stub, patch("quicksight_migration.aws.connect", return_value=session),
+              patch("quicksight_migration.aws.import_source", side_effect=stage),
+              patch("quicksight_migration.aws.time.time", side_effect=lambda: clock[0])):
+            stub.add_client_error("describe_asset_bundle_import_job", service_error_code="ResourceNotFoundException",
+                                  expected_params={"AwsAccountId": TARGET, "AssetBundleImportJobId": "qsm-" + plan["plan_id"]})
+            with self.assertRaisesRegex(MigrationError, "safe import window"):
+                apply_plan(self.bundle, plan, 1, 1, unsigned_plan_id=plan["plan_id"])
+            stub.assert_no_pending_responses()
+
+    def test_arns_must_match_partition_and_identify_a_resource(self):
+        from quicksight_migration.backup import asset_arn
+        from quicksight_migration.model import permission_grants, resource_id
+        target = Environment(TARGET, REGION)
+        foreign = arn("dataset", "sales", TARGET).replace("arn:aws:", "arn:aws-cn:")
+        with self.assertRaises(MigrationError):
+            resource_id(foreign, "dataset", target)
+        with self.assertRaises(MigrationError):
+            asset_arn({"Arn": foreign}, "dataset/sales", target)
+        principal = arn("group", "default/readers", TARGET).replace("arn:aws:", "arn:aws-cn:")
+        with self.assertRaises(MigrationError):
+            permission_grants({"Principals": [principal], "Actions": ["quicksight:DescribeDashboard"]}, target)
+        for field, value in (("role_arn", f"arn:aws:iam::{TARGET}:role/"),
+                             ("secret_arn", f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:"),
+                             ("role_arn", f"arn:aws-cn:iam::{TARGET}:role/valid")):
+            with self.subTest(value=value):
+                self.config["bindings"]["sales"][field] = value
+                self.write_config()
+                with self.assertRaisesRegex(MigrationError, field):
+                    config_from(self.config_path)
+                del self.config["bindings"]["sales"][field]
+        self.assertEqual(Environment(TARGET, "cn-north-1").partition, "aws-cn")
+        self.assertEqual(Environment(TARGET, "us-gov-west-1").partition, "aws-us-gov")
 
     def test_same_environment_requires_prefix(self):
         self.config["target"]["account_id"] = SOURCE
