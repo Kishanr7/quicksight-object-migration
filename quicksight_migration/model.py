@@ -252,14 +252,25 @@ def dataset_links(dataset, environment, *, live=False):
     )
 
 
-def sql_queries(dataset, environment, sources, *, dataset_id, live=False, prefix="", planned_ids=(), relational_sources=()):
+def sql_queries(dataset, environment, sources, *, dataset_id, live=False, prefix="", planned_ids=(),
+                relational_sources=(), include_external=False):
     """Index query definitions by physical table ID so swaps and duplicates remain visible."""
     def field(name):
         return name[0].upper() + name[1:] if live else name
 
     queries = {}
-    for table_id, physical in sorted(dataset.get(field("physicalTableMap"), {}).items()):
+    physical_map = dataset.get(field("physicalTableMap"), {})
+    if not isinstance(physical_map, dict):
+        raise MigrationError(f"dataset {dataset_id}: physical table map must be an object")
+    for table_id, physical in sorted(physical_map.items()):
+        context = f"dataset {dataset_id}, physical table {table_id}"
+        if not isinstance(physical, dict) or sum(value is not None for value in physical.values()) != 1:
+            raise MigrationError(f"{context}: expected exactly one physical table definition")
         for shape, table in physical.items():
+            if table is None:
+                continue
+            if not isinstance(table, dict):
+                raise MigrationError(f"{context}: {shape} must be an object")
             if shape not in (field("relationalTable"), field("customSql")):
                 for arn in references(table, field("dataSourceArn")):
                     linked_source = resource_id(arn, "datasource", environment)
@@ -267,14 +278,11 @@ def sql_queries(dataset, environment, sources, *, dataset_id, live=False, prefix
                         engine = "SQL" if linked_source in relational_sources else "Athena"
                         raise MigrationError(f"dataset {dataset_id}, physical table {table_id}: unsupported {engine} query shape {shape}")
                 continue
-            if table is None:
-                continue
             source = resource_id(table.get(field("dataSourceArn")), "datasource", environment)
-            if source not in sources and table_id not in planned_ids:
+            if not include_external and source not in sources and table_id not in planned_ids:
                 continue
-            relational = source in relational_sources
+            relational = source in relational_sources or (include_external and source not in sources)
             engine = "SQL" if relational else "Athena"
-            context = f"dataset {dataset_id}, physical table {table_id}"
             query = {"data_source": prefix + source}
             if shape == field("customSql"):
                 sql = table.get(field("sqlQuery"))
@@ -506,6 +514,8 @@ def build_plan(bundle, config):
     for source_id, binding in sorted(config["bindings"].items()):
         kind = assets["datasource"][source_id].get("type")
         if binding.get("type") in SQL_PARAMETERS:
+            if kind not in SQL_ENGINES:
+                raise MigrationError(f"binding {source_id} must match bundle data source type {kind}")
             try:
                 entry = sql_override(prefix + source_id, binding, target, kind)
             except ValueError as exc:
@@ -670,6 +680,16 @@ def load_plan(path):
                              "regenerate the plan with the version used for apply")
     object_fields(payload, "plan", required, optional)
     approval_mode(plan)
+    if "sql_tables" in plan:
+        athena_ids = {entry["DataSourceId"] for entry in plan["override_parameters"].get("DataSources", [])
+                      if "AthenaParameters" in entry["DataSourceParameters"]}
+        legacy = {}
+        for dataset, tables in plan["sql_tables"].items():
+            subset = {key: query for key, query in tables.items() if query["data_source"] in athena_ids}
+            if subset:
+                legacy[dataset] = subset
+        if legacy != plan.get("athena_tables", {}):
+            raise MigrationError("inconsistent Athena and SQL query records; regenerate the plan")
     for bindings in plan["expected_bindings"].values():
         for binding in bindings:
             if binding.get("type", "").upper() in SQL_ENGINES:

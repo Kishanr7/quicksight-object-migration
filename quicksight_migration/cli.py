@@ -159,7 +159,13 @@ def main(argv=None):
                 for entry in plan["restore"]["left_in_place"]:
                     print(f"  left in place: {entry}")
                 for binding in plan["override_parameters"].get("DataSources", []):
-                    print(f"  {binding['DataSourceId']}: {json.dumps(binding['DataSourceParameters'], sort_keys=True)}")
+                    detail = json.dumps(binding['DataSourceParameters'], sort_keys=True)
+                    if binding["DataSourceId"] in plan.get("sql_types", {}):
+                        detail += f" VPC {binding['VpcConnectionProperties']['VpcConnectionArn']} secret {binding['Credentials']['SecretArn']}"
+                    print(f"  {binding['DataSourceId']}: {detail}")
+                for dataset, queries in sorted(plan.get("sql_tables", {}).items()):
+                    for table, query in sorted(queries.items()):
+                        print(f"  dataset {dataset}, physical table {table} ({query['data_source']}): {query_label(query)}")
             elif not args.offline:
                 sys.stdout.flush()
                 try:

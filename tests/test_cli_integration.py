@@ -195,7 +195,8 @@ class Handler(BaseHTTPRequestHandler):
             if body not in (self.server.bundle, self.server.backup_bundle) or payload["FailureAction"] != "ROLLBACK":
                 return self.error("InvalidParameterValueException", 400)
             job = payload.copy()
-            if any("S3Parameters" not in item["DataSourceParameters"] for item in payload["OverrideParameters"].get("DataSources", [])):
+            if body == self.server.backup_bundle or any("S3Parameters" not in item["DataSourceParameters"]
+                                                      for item in payload["OverrideParameters"].get("DataSources", [])):
                 with ZipFile(io.BytesIO(body)) as archive:
                     if "dataset/base.json" in archive.namelist():
                         job["testPhysicalTables"] = json.loads(archive.read("dataset/base.json"))["physicalTableMap"]
@@ -406,6 +407,10 @@ class Handler(BaseHTTPRequestHandler):
                 params = next(iter(result["DataSourceParameters"].values()))
                 if self.server.drift in ("Host", "Database") and self.server.drift in params:
                     params[self.server.drift] = "wrong"
+                if self.server.drift == "FederatedCatalog" and "RedshiftParameters" in connections[asset_id]:
+                    params["FederatedCatalog"] = "other@warehouse"
+                if self.server.drift in ("ClusterId", "InstanceId", "Port") and self.server.drift in params:
+                    params[self.server.drift] = 1 if self.server.drift == "Port" else "other"
                 if self.server.drift == "SecretArn":
                     result["SecretArn"] += "-other"
                 if self.server.drift == "VpcConnectionArn":
@@ -720,6 +725,7 @@ class WireTests(unittest.TestCase):
         self.assertFalse(self.server.calls("kms-verify"))
 
     def test_mixed_sql_engines_plan_apply_diff_and_verify(self):
+        self.settings["prefix"] = "prod-"
         assets = fixture_assets()
         secret = f"arn:aws:secretsmanager:{REGION}:{TARGET}:secret:analytics-AbCdEf"
         vpc = arn("vpcConnection", "prod", TARGET)
@@ -756,15 +762,55 @@ class WireTests(unittest.TestCase):
         for part in (host + ":5432/reporting", "cluster warehouse", "workgroup prod", vpc, secret,
                      "public.orders", "uses reviewed custom SQL", "AwsDataCatalog.lake.orders"):
             self.assertIn(part, output)
+        reviewed = json.loads(self.plan.read_text())
+        self.assertEqual(reviewed["sql_types"]["prod-warehouse"], "REDSHIFT")
+        self.assertEqual(reviewed["sql_tables"]["prod-base"]["warehouse"]["data_source"], "prod-warehouse")
+        del reviewed["sql_tables"]["prod-base"]["lake"]
+        reviewed.pop("plan_id")
+        reviewed["plan_id"] = plan_digest(reviewed)
+        inconsistent = self.root / "inconsistent.json"
+        inconsistent.write_text(json.dumps(reviewed))
+        self.server.operations.clear()
+        self.run_cli("verify", "--plan", inconsistent, fail="inconsistent Athena and SQL query records")
+        self.assertFalse(self.server.operations)
         self.sign()
         self.apply()
         self.run_cli("verify", "--plan", self.plan)
         output = self.run_cli("diff", "--plan", self.plan).stdout
         for part in ("InstanceId: analytics -> analytics", "WorkgroupName: prod -> prod", f"SecretArn: {secret} -> {secret}"):
             self.assertIn(part, output)
-        for field in ("Host", "Database", "SecretArn", "VpcConnectionArn", "sql"):
+        for field in ("Host", "Port", "Database", "ClusterId", "InstanceId", "FederatedCatalog", "SecretArn", "VpcConnectionArn", "sql"):
             self.server.drift = field
             self.run_cli("verify", "--plan", self.plan, fail="query differs" if field == "sql" else field)
+
+    def test_dataset_only_restore_pins_external_tables_and_custom_sql(self):
+        self.prepare()
+        self.generate_plan()
+        dataset = {"dataSetId": "base", "physicalTableMap": {
+            "orders": {"relationalTable": {"dataSourceArn": arn("datasource", "external", TARGET),
+                                           "schema": "prior", "name": "orders"}},
+            "totals": {"customSql": {"dataSourceArn": arn("datasource", "external", TARGET),
+                                     "sqlQuery": "select sum(amount) from prior.orders"}}}}
+        self.server.preexisting["data-sets", "base"] = {"DataSet": {"Arn": arn("dataset", "base", TARGET)}}
+        buf = io.BytesIO()
+        with ZipFile(buf, "w") as archive:
+            archive.writestr("dataset/base.json", json.dumps(dataset))
+        self.server.backup_bundle = buf.getvalue()
+        directory = self.root / "snapshots"
+        self.apply("--backup", directory)
+        self.bundle, = directory.glob("*.qs")
+        self.plan, self.approval = self.root / "rollback.plan", self.root / "rollback.approval"
+        result = self.run_cli("restore-plan", "--backup", self.bundle, "--config", self.config, "--output", self.plan)
+        self.assertIn("prior.orders", result.stdout)
+        self.assertIn("custom SQL", result.stdout)
+        self.sign()
+        self.apply()
+        for drift in ("sql", "schema", "table"):
+            self.server.drift = drift
+            self.run_cli("verify", "--plan", self.plan, fail="restored SQL queries differ")
+            preview = self.run_cli("diff", "--plan", self.plan).stdout
+            self.assertIn(" -> ", preview)
+            self.assertIn("prior.orders", preview)
 
     def test_redshift_backup_and_restore_uses_archived_connection(self):
         self.prepare()
@@ -783,7 +829,9 @@ class WireTests(unittest.TestCase):
         self.apply("--backup", directory)
         self.bundle, = directory.glob("*.qs")
         self.plan, self.approval = self.root / "rollback.json", self.root / "rollback.approval"
-        self.run_cli("restore-plan", "--backup", self.bundle, "--config", self.config, "--output", self.plan)
+        summary = self.run_cli("restore-plan", "--backup", self.bundle, "--config", self.config, "--output", self.plan)
+        self.assertIn(secret, summary.stdout)
+        self.assertIn(arn("vpcConnection", "original", TARGET), summary.stdout)
         self.sign()
         self.apply()
         self.run_cli("verify", "--plan", self.plan)

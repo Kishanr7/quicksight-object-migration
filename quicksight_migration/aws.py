@@ -18,7 +18,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
-from .sql import connection_comparisons
+from .sql import connection_comparisons, require_sql_readback
 from .refresh import refresh_datasets
 from .preflight import load_bundle
 
@@ -307,6 +307,7 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
         verify_signature(kms, claims, signature)
     client = quicksight(session)
     reader = quicksight_reader(session)
+    require_sql_readback(reader, plan)
     job_id = "qsm-" + plan["plan_id"]
     request = {"AwsAccountId": target.account_id, "AssetBundleImportJobId": job_id}
     print(f"Import job {job_id} in {target.account_id}/{target.region}", flush=True)
@@ -362,8 +363,8 @@ def verify_bindings(client, target, expected, *, roles=None, athena_tables=None,
             if athena_tables and dataset_id in athena_tables:
                 planned = athena_tables[dataset_id]
                 current = sql_queries(data, target, {q["data_source"] for q in planned.values()},
-                                         dataset_id=dataset_id, live=True, planned_ids=planned,
-                                      relational_sources=sql_overrides or {})
+                                      dataset_id=dataset_id, live=True, planned_ids=planned,
+                                      relational_sources=sql_overrides or {}, include_external=bool(sql_overrides))
                 for matches, difference in query_comparisons(current, planned):
                     if not matches:
                         engine = "SQL" if sql_overrides else "Athena"
@@ -463,6 +464,7 @@ def verify_plan(plan, *, refresh=False, timeout=900, interval=5, attempt=1, on_v
     permissions = permission_rules(plan, target)
     session = connect(target)
     reader = quicksight_reader(session)
+    require_sql_readback(reader, plan)
     refresh_inputs = {} if refresh else None
     checked = verify_deployment(reader, target, plan, permissions, refresh_inputs=refresh_inputs,
                                 allow_extra_grants=allow_extra_grants)

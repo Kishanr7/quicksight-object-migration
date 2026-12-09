@@ -15,7 +15,7 @@ def workgroup_host(name, target):
     return f"{name}.{target.account_id}.{target.region}.redshift-serverless.{domain}"
 
 
-def sql_override(source_id, binding, target, engine=None):
+def sql_override(source_id, binding, target, engine=None, *, archived=False):
     kind = binding["type"]
     required = {"type", "secret_arn", "database"}
     required.update({"instance_id"} if kind == "rds" else {"host", "port"})
@@ -24,6 +24,8 @@ def sql_override(source_id, binding, target, engine=None):
         if len(choices) != 1:
             raise ValueError("Redshift requires exactly one of cluster_id and workgroup_name")
         required.update(choices)
+        if archived and "cluster_id" in choices and not (binding.keys() & {"host", "port"}):
+            required -= {"host", "port"}
     missing = required - binding.keys()
     extra = binding.keys() - required - {"vpc_connection_arn"}
     if missing or extra:
@@ -48,6 +50,8 @@ def sql_override(source_id, binding, target, engine=None):
         matches("host", rf"(?=.{{1,253}}$){DNS_LABEL}(?:\.{DNS_LABEL})*")
         if type(binding["port"]) is not int or not 1 <= binding["port"] <= 65535:
             raise ValueError(f"invalid port for {source_id}")
+    if "cluster_id" in binding and ".redshift-serverless." in binding.get("host", "").lower():
+        raise ValueError("a Serverless endpoint requires workgroup_name instead of cluster_id")
     if "workgroup_name" in binding and binding["host"] != workgroup_host(binding["workgroup_name"], target):
         raise ValueError("workgroup_name must match the canonical target Redshift Serverless host")
     scope = rf"{re.escape(target.region)}:{target.account_id}"
@@ -68,7 +72,20 @@ def sql_fields(data, shape):
               "SecretArn": data.get("SecretArn"), "VpcConnectionArn": data.get("VpcConnectionProperties", {}).get("VpcConnectionArn")}
     if shape == "RedshiftParameters" and not params.get("ClusterId") and params.get("Host"):
         values["WorkgroupName"] = params["Host"].partition(".")[0]
+    if shape == "RedshiftParameters":
+        for key in ("IAMParameters", "FederatedCatalog"):
+            if params.get(key):
+                values[key] = params[key]
+        if params.get("IdentityCenterConfiguration", {}).get("EnableIdentityPropagation"):
+            values["EnableIdentityPropagation"] = True
     return values
+
+
+def require_sql_readback(client, plan):
+    if "REDSHIFT" in plan.get("sql_types", {}).values():
+        model = client.meta.service_model.shape_for("RedshiftParameters")
+        if "FederatedCatalog" not in model.members:
+            raise ValueError("upgrade boto3 to verify Redshift: this SDK cannot read FederatedCatalog")
 
 
 def connection_comparisons(engine, override, live):
@@ -78,6 +95,8 @@ def connection_comparisons(engine, override, live):
     actual = sql_fields(live, actual_shape)
     expected["ParameterType"], actual["ParameterType"] = shape, actual_shape
     for key in sorted(expected.keys() | actual.keys()):
+        if key in {"Host", "Port"} and expected.get("ClusterId") and expected["Host"] is None:
+            continue  # AWS may resolve a cluster-only archived connection to an endpoint.
         if expected.get(key) is not None or actual.get(key) is not None:
             yield key, actual.get(key), expected.get(key)
 
@@ -112,4 +131,4 @@ def archived_sql_override(source_id, source, target):
         if not isinstance(host, str):
             raise ValueError("missing archived Redshift host or cluster ID")
         binding["workgroup_name"] = host.partition(".")[0]
-    return sql_override(source_id, binding, target, source["type"])
+    return sql_override(source_id, binding, target, source["type"], archived=True)

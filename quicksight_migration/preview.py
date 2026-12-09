@@ -2,7 +2,7 @@
 
 from botocore.exceptions import ClientError
 
-from .sql import connection_comparisons
+from .sql import connection_comparisons, require_sql_readback
 from .aws import connect, quicksight_reader
 from .model import Environment, MigrationError, SOURCE_PARAMETERS, sql_queries, identifier, planned_source_type, query_comparisons, source_destination
 
@@ -74,6 +74,7 @@ def preview_target(plan, *, require_complete=False):
     if require_complete and unknown:
         raise MigrationError("; ".join(unknown))
     client = quicksight_reader(connect(target))
+    require_sql_readback(client, plan)
     lines = []
     created = 0
     for label, method, params, planned in assets:
@@ -85,9 +86,12 @@ def preview_target(plan, *, require_complete=False):
         lines.append(f"REPLACE {label}")
         tables = plan.get("sql_tables", plan.get("athena_tables", {})).get(params.get("DataSetId"))
         if method == "describe_data_set" and tables:
-            current = sql_queries(response["DataSet"], target, {q["data_source"] for q in tables.values()},
-                                     dataset_id=params["DataSetId"], live=True, planned_ids=tables,
-                                     relational_sources=plan.get("sql_types", {}))
+            archived = {q["data_source"] for q in tables.values()}
+            known = {entry["DataSourceId"] for entry in plan["override_parameters"].get("DataSources", [])}
+            relational = set(plan.get("sql_types", {})) | (archived - known)
+            current = sql_queries(response["DataSet"], target, archived, dataset_id=params["DataSetId"],
+                                  live=True, planned_ids=tables, relational_sources=relational,
+                                  include_external="sql_tables" in plan)
             for _, comparison in query_comparisons(current, tables):
                 lines.append(f"  query (current -> planned): {comparison}")
         if planned is not None:

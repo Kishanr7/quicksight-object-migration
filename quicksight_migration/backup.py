@@ -153,7 +153,7 @@ def restore_payload(bundle, metadata, target, config):
     sql_types = {k: v["type"] for k, v in assets["datasource"].items() if v.get("type") in SQL_ENGINES}
     for key, dataset in assets["dataset"].items():
         restore["dataset_links"][key] = [sorted(group) for group in dataset_links(dataset, target)]
-        queries = sql_queries(dataset, target, athena | sql_types.keys(), dataset_id=key, relational_sources=sql_types)
+        queries = sql_queries(dataset, target, athena | sql_types.keys(), dataset_id=key, relational_sources=sql_types, include_external=True)
         if queries:
             tables[key] = queries
     payload = {"schema_version": 1, "created_at": int(time.time()), "nonce": secrets.token_hex(16),
@@ -161,11 +161,15 @@ def restore_payload(bundle, metadata, target, config):
                "bundle_sha256": metadata["bundle_sha256"], "planned_assets": inventory,
                "override_parameters": {"DataSources": bindings} if bindings else {},
                "expected_bindings": {}, "restore": restore}
+    if sql_types or any(q["data_source"] not in athena for refs in tables.values() for q in refs.values()):
+        payload["sql_tables"] = tables
     if sql_types:
-        payload.update(sql_types=sql_types, sql_tables=tables)
+        payload["sql_types"] = sql_types
     if athena and tables:
         legacy = {k: {table: q for table, q in refs.items() if q["data_source"] in athena} for k, refs in tables.items()}
-        payload["athena_tables"] = {k: refs for k, refs in legacy.items() if refs}
+        legacy = {k: refs for k, refs in legacy.items() if refs}
+        if legacy:
+            payload["athena_tables"] = legacy
     if parents:
         payload["refresh_schedule_datasets"] = parents
     if bundle.stat().st_size > BODY_LIMIT:
@@ -288,8 +292,11 @@ def verify_restore(client, target, plan, refresh_inputs, *, allow_extra_grants=F
             if [sorted(parents), sorted(sources)] != restore["dataset_links"][key]:
                 raise MigrationError(f"{label}: restored dataset dependencies differ")
             tables = plan.get("sql_tables", plan.get("athena_tables", {})).get(key, {})
-            if tables and sql_queries(data, target, {q["data_source"] for q in tables.values()},
-                                         dataset_id=key, live=True, planned_ids=tables, relational_sources=plan.get("sql_types", {})) != tables:
+            known = {entry["DataSourceId"] for entry in plan["override_parameters"].get("DataSources", [])}
+            archived = {q["data_source"] for q in tables.values()}
+            relational = set(plan.get("sql_types", {})) | (archived - known)
+            if tables and sql_queries(data, target, archived, dataset_id=key, live=True, planned_ids=tables,
+                                      relational_sources=relational, include_external=True) != tables:
                 raise MigrationError(f"{label}: restored SQL queries differ")
             if refresh_inputs is not None:
                 refresh_inputs[key] = (data.get("ImportMode"), parents)
