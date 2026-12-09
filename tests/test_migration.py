@@ -202,7 +202,7 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual(self.run_cli("export", "--config", self.config_path, "--output", exported)[0], 0)
                 self.assertEqual(exported.read_bytes(), self.bundle.read_bytes())
                 code, output, errors = self.run_cli(
-                    "plan", "--config", self.config_path, "--bundle", exported, "--output", self.plan_path
+                    "plan", "--offline", "--config", self.config_path, "--bundle", exported, "--output", self.plan_path
                 )
                 self.assertEqual((code, errors), (0, ""))
                 self.assertIn("prod-operations -> prod-sales -> prod-base -> prod-sales", output)
@@ -474,7 +474,7 @@ class MigrationTests(unittest.TestCase):
     def test_plan_refuses_to_overwrite_output(self):
         self.plan_path.write_text("review in progress", encoding="utf-8")
         code, _, errors = self.run_cli(
-            "plan", "--config", self.config_path, "--bundle", self.bundle, "--output", self.plan_path
+            "plan", "--offline", "--config", self.config_path, "--bundle", self.bundle, "--output", self.plan_path
         )
         self.assertEqual(code, 1)
         self.assertIn("exists", errors.lower())
@@ -567,6 +567,40 @@ class MigrationTests(unittest.TestCase):
         self.write_bundle(assets)
         with self.assertRaisesRegex(MigrationError, "dataset path empty has no data source"):
             self.plan()
+
+    def test_diff_describes_schedule_with_prefixed_dataset_and_schedule(self):
+        from quicksight_migration.preview import preview_target
+        assets = fixture_assets()
+        assets["refreshSchedule/nightly"] = {"dataSetArn": arn("dataset", "base")}
+        self.write_bundle(assets)
+        self.config["prefix"] = "qa-"
+        self.write_config()
+        plan = self.plan()
+        client = aws_client("quicksight")
+        requests = [
+            ("describe_dashboard", {"DashboardId": "qa-operations"}),
+            ("describe_data_set", {"DataSetId": "qa-base"}),
+            ("describe_data_set", {"DataSetId": "qa-sales"}),
+            ("describe_data_source", {"DataSourceId": "qa-sales"}),
+            ("describe_refresh_schedule", {"DataSetId": "qa-base", "ScheduleId": "qa-nightly"}),
+        ]
+        with Stubber(client) as stub:
+            for operation, params in requests:
+                stub.add_client_error(operation, service_error_code="ResourceNotFoundException",
+                                      expected_params={"AwsAccountId": TARGET, **params})
+            with patch("quicksight_migration.preview.connect") as session:
+                session.return_value.client.return_value = client
+                self.assertIn("5 create, 0 replace", preview_target(plan))
+            stub.assert_no_pending_responses()
+
+    def test_diff_rejects_incomplete_inventory_before_aws(self):
+        from quicksight_migration.preview import preview_target
+        plan = self.plan()
+        with patch("quicksight_migration.preview.connect") as connect:
+            for inventory in ([], ["unknown/id.json"], ["refreshSchedule/orphan.json"]):
+                with self.subTest(inventory=inventory), self.assertRaises(MigrationError):
+                    preview_target({**plan, "planned_assets": inventory})
+            connect.assert_not_called()
 
     def test_plan_inventory_lists_bundled_dependencies(self):
         assets = fixture_assets()
@@ -711,7 +745,7 @@ class BundleLimitTests(unittest.TestCase):
             archive.writestr("dashboard/operations.json", " " * (MAX_MEMBER_BYTES + 1))
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors):
-            code = main(["plan", "--config", str(self.config_path), "--bundle", str(self.bundle),
+            code = main(["plan", "--offline", "--config", str(self.config_path), "--bundle", str(self.bundle),
                          "--output", str(self.root / "plan.json")])
         self.assertEqual(code, 1)
         self.assertIn("expands past", errors.getvalue())
@@ -757,7 +791,7 @@ class AuditRoundTwoTests(unittest.TestCase):
     def plan_cli(self):
         errors = io.StringIO()
         with contextlib.redirect_stderr(errors):
-            code = main(["plan", "--config", str(self.config_path), "--bundle", str(self.bundle),
+            code = main(["plan", "--offline", "--config", str(self.config_path), "--bundle", str(self.bundle),
                          "--output", str(self.root / "plan.json")])
         return code, errors.getvalue()
 

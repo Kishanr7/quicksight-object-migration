@@ -7,8 +7,11 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from zipfile import BadZipFile
 
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import (
+    BotoCoreError, ClientError, EndpointConnectionError, NoCredentialsError, ProfileNotFound, ProxyConnectionError,
+)
 
+from .preview import preview_target
 from .approval import read_approval
 from .aws import apply_plan, export_bundle, private_opener, sign_plan, verify_plan
 from .model import build_plan, config_from, identifier, load_plan
@@ -43,6 +46,9 @@ def parser():
     plan.add_argument("--config", required=True, type=Path)
     plan.add_argument("--bundle", required=True, type=Path)
     plan.add_argument("--output", required=True, type=Path)
+    plan.add_argument("--offline", action="store_true", help="skip all target AWS calls and credential discovery")
+    diff = commands.add_parser("diff", help="preview target creates and replacements without writing to AWS")
+    diff.add_argument("--plan", required=True, type=Path)
     sign = commands.add_parser("sign", help="approve the reviewed plan with an AWS KMS ML-DSA key")
     sign.add_argument("--plan", required=True, type=Path)
     sign.add_argument("--bundle", required=True, type=Path)
@@ -73,6 +79,14 @@ def main(argv=None):
             print(f"Exported {args.output}")
         elif args.command == "plan":
             plan = build_plan(args.bundle, config_from(args.config))
+            if args.output.exists():
+                raise FileExistsError(f"output already exists: {args.output}")
+            preview = None
+            if not args.offline:
+                try:
+                    preview = preview_target(plan)
+                except (NoCredentialsError, ProfileNotFound, EndpointConnectionError, ProxyConnectionError):
+                    preview = "Target preview unavailable offline. Run qs-migrate diff with target credentials."
             with open(args.output, "x", encoding="utf-8", opener=private_opener) as stream:
                 json.dump(plan, stream, indent=2, sort_keys=True)
                 stream.write("\n")
@@ -85,6 +99,10 @@ def main(argv=None):
             for dashboard, bindings in sorted(plan["expected_bindings"].items()):
                 for binding in bindings:
                     print(f"  {dashboard} -> {' -> '.join(binding['path'])}: {binding['manifest']}")
+            if preview:
+                print(preview)
+        elif args.command == "diff":
+            print(preview_target(load_plan(args.plan)))
         elif args.command == "sign":
             if args.output.exists():
                 raise FileExistsError(f"output already exists: {args.output}")

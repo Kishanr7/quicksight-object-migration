@@ -404,9 +404,9 @@ class WireTests(unittest.TestCase):
         return self.run_cli("export", "--config", self.config, "--output", self.bundle,
                             "--timeout", 3, "--poll-interval", 1, *args, fail=fail)
 
-    def plan_bundle(self, fail=None):
+    def plan_bundle(self, fail=None, *, offline=True):
         return self.run_cli("plan", "--config", self.config, "--bundle", self.bundle,
-                            "--output", self.plan, fail=fail)
+                            "--output", self.plan, *(["--offline"] if offline else []), fail=fail)
 
     def sign(self, profile="test-approver", fail=None, *, key=TRUSTED_KEY):
         return self.run_cli(
@@ -423,6 +423,45 @@ class WireTests(unittest.TestCase):
         self.bundle.write_bytes(self.server.bundle)
         self.plan_bundle()
         self.sign()
+
+    def test_online_plan_and_diff_preview_prefixed_assets(self):
+        self.settings["prefix"] = "qa-"
+        role = f"arn:aws:iam::{TARGET}:role/reader"
+        self.settings["bindings"]["sales"]["role_arn"] = role
+        self.prepare()
+        self.bundle.write_bytes(self.server.bundle)
+        before = self.plan_bundle(offline=False).stdout
+        self.assertIn("CREATE  dashboard/qa-operations", before)
+        self.assertIn("4 create, 0 replace", before)
+        self.assertFalse(self.server.calls("import"))
+        self.sign()
+        self.apply()
+        self.server.drift = "manifest"
+        after = self.run_cli("diff", "--plan", self.plan).stdout
+        self.assertIn("REPLACE datasource/qa-sales", after)
+        self.assertIn(f"s3://{DEV}/{KEY} -> s3://{PROD}/{KEY}", after)
+        self.assertIn(f"role: {role} -> {role}", after)
+        self.server.drift = "data-role"
+        drifted = self.run_cli("diff", "--plan", self.plan).stdout
+        self.assertIn(f"role: arn:aws:iam::{TARGET}:role/wrong -> {role}", drifted)
+        self.assertIn("0 create, 4 replace", after)
+        self.assertEqual(len(self.server.calls("import")), 1)
+
+    def test_diff_access_denied_is_not_a_create(self):
+        self.prepare()
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle()
+        self.server.deploy_prefixes[TARGET_KEY] = "restricted-"
+        self.run_cli("diff", "--plan", self.plan, fail="AccessDeniedException")
+        self.assertFalse(self.server.calls("import"))
+
+    def test_plan_without_target_profile_stays_offline(self):
+        self.settings["target"]["profile"] = "absent"
+        self.prepare()
+        self.bundle.write_bytes(self.server.bundle)
+        self.assertIn("preview unavailable offline", self.plan_bundle(offline=False).stdout)
+        self.assertTrue(self.plan.exists())
+        self.assertFalse(self.server.operations)
 
     def test_complete_promotion_with_two_profiles_over_tls(self):
         self.settings["prefix"] = "prod-"

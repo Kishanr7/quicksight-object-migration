@@ -209,7 +209,7 @@ def plan_digest(payload):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix=""):
+def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", schedule_parents=None):
     """Reject unreviewed datasets and embedded permissions in any bundle asset."""
     inventory = []
     dataset_entries = set()
@@ -235,6 +235,12 @@ def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix=""):
                 raise MigrationError(f"{name} has invalid linkSharingConfiguration")
             if asset.get("permissions") or sharing.get("permissions"):
                 raise MigrationError(f"{name} includes source permissions; re-export without permissions")
+            if schedule_parents is not None and name.partition("/")[0].lower() == "refreshschedule":
+                parent = asset.get("dataSetId")
+                if not parent and isinstance(asset.get("dataSetArn"), str):
+                    parent = asset["dataSetArn"].split(":dataset/")[-1]
+                if isinstance(parent, str) and parent in selected_datasets:
+                    schedule_parents[name] = parent
             inventory.append(name)
     if len(inventory) != len(set(inventory)):
         raise MigrationError("bundle contains duplicate resource files")
@@ -387,8 +393,10 @@ def build_plan(bundle, config):
         ]
     if seen_sources != set(config["bindings"]):
         raise MigrationError("bundle contains data sources outside the selected dashboard paths")
+    schedule_parents = {}
     inventory = inspect_bundle_inventory(
-        bundle, seen_datasets, local_prefix=prefix if source.key() == target.key() else ""
+        bundle, seen_datasets, local_prefix=prefix if source.key() == target.key() else "",
+        schedule_parents=schedule_parents,
     )
     params = {"DataSources": api_entries}
     if prefix:
@@ -407,6 +415,8 @@ def build_plan(bundle, config):
         "expected_bindings": expected,
         "planned_assets": inventory,
     }
+    if schedule_parents:
+        payload["refresh_schedule_datasets"] = schedule_parents
     for key in ("override_permissions", "staging_bucket"):
         if key in config:
             payload[key] = config[key]
@@ -423,7 +433,7 @@ def load_plan(path):
         raise MigrationError("plan is unsupported or changed after creation; generate it again")
     required = {"schema_version", "created_at", "source", "target", "bundle_sha256",
                 "override_parameters", "expected_bindings"}
-    optional = {"override_permissions", "staging_bucket", "nonce", "planned_assets", "approval"}
+    optional = {"override_permissions", "staging_bucket", "nonce", "planned_assets", "approval", "refresh_schedule_datasets"}
     extra = payload.keys() - required - optional
     if extra:
         raise MigrationError(f"plan contains unknown fields {sorted(extra)} from a different version; "
