@@ -1,9 +1,9 @@
 # QuickSight Object Migration
 
-`qs-migrate` promotes S3-backed Amazon QuickSight dashboards between AWS
+`qs-migrate` promotes Amazon QuickSight dashboards backed by S3 or Athena between AWS
 environments. It exports dashboard dependencies, produces a reviewable plan,
 requires a signed approval by default before import, and reads back the published dashboard
-to verify its S3 manifest bindings.
+to verify its data source bindings.
 
 ## Install
 
@@ -21,7 +21,7 @@ python -m pip install quicksight-object-migration
 
 Copy [examples/migration.json](https://github.com/Kishanr7/quicksight-object-migration/blob/main/examples/migration.json) to `migration.json`.
 Set the source and target accounts, regions, profiles, and source dashboard
-IDs. Map each source data source ID to its exact target manifest URI.
+IDs. Map each source data source ID to its target S3 manifest or Athena SQL workgroup.
 See [Cross-account and same-account setup](https://github.com/Kishanr7/quicksight-object-migration/blob/main/docs/migration-setup.md) for role
 permissions and examples for QA and production in one account.
 
@@ -51,12 +51,43 @@ A read-back mismatch fails apply and leaves
 the job ID in the output. A successful AWS import with a read-back mismatch
 requires a corrective import. Verify is a read-only recheck.
 
+### Athena bindings
+
+Use a source ID as the key and specify the destination workgroup. The target
+IAM role is optional. Keep existing S3 entries in the same bindings object.
+
+```json
+{
+  "athena_databases": ["analytics"],
+  "bindings": {
+    "orders": {"type": "athena", "work_group": "qa-analytics", "role_arn": "arn:aws:iam::111122223333:role/qs-athena"},
+    "sales": {"manifest": "s3://qa-sales/manifests/sales.json"}
+  }
+}
+```
+
+Athena import overrides change only the workgroup and access role. Datasets
+retain their catalog, database, table names and custom SQL. For the cross-account
+example above, `analytics` means `AwsDataCatalog.analytics` in the destination.
+Use environment-neutral names backed by the intended data in each account.
+
+Within one account and region, `dev_analytics.sales` still resolves to the same
+table after import, even with a production workgroup or a prefixed dashboard ID.
+To share it deliberately, set `"athena_databases": ["AwsDataCatalog.dev_analytics"]`
+and `"athena_shared_databases": true`. For separate databases, change the source
+dataset to the intended references before exporting. For custom SQL, review the
+actual query in the export and set `"athena_custom_sql": "reviewed"` alongside
+the database list. The CLI pins the SQL hash; it cannot establish which databases
+the SQL accesses. Same-account, same-region custom SQL also requires
+`"athena_shared_databases": true`. Catalog and database names in the allowlist
+are matched without regard to case. The plan preserves their original spelling. Apply and verify compare the deployed queries to the reviewed plan.
+
 ### Preview destination changes
 
 Run `qs-migrate diff --plan prod.plan.json` to check every planned destination
 ID using the target profile. The preview applies the configured prefix and
 reports CREATE or REPLACE. Existing data sources also show current and planned
-S3 manifest and role values. An unspecified planned role means the import
+S3 manifests or Athena workgroups and role values. An unspecified planned role means the import
 supplies no explicit role override. The counts describe the target at the time
 of the check. Rerun diff just before approval if the target may have changed.
 
@@ -67,7 +98,7 @@ Standalone `diff` requires target STS and Describe access. Only a resource-not-f
 response counts as CREATE. Credential, identity and service errors fail the command.
 An unsupported inventory entry is reported as UNKNOWN alongside the results for
 other assets. Any UNKNOWN makes diff exit nonzero. For existing data sources,
-diff shows the current type and flags a mismatch with the planned S3 type.
+diff shows the current type and flags a mismatch with the planned connector type.
 Refresh schedule lookup assumes `refreshSchedule/<id>.json` files containing
 `dataSetId` or `dataSetArn`. This assumption still needs checking against a real export.
 
@@ -171,7 +202,7 @@ for runtime requirements and handshake verification.
 
 ## Supported scope
 
-The tool handles S3 manifest-backed dashboards and their bundled dependencies
+The tool handles S3 manifest and Athena dashboards, including mixed-source dashboards, and their bundled dependencies
 through the native Asset Bundle APIs. The planner rejects other data source
 types. Verification checks published bindings, configured roles, and explicit
 grants. S3 object contents, SPICE freshness, dashboard visuals, group membership,

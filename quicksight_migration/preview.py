@@ -3,7 +3,7 @@
 from botocore.exceptions import ClientError
 
 from .aws import connect, quicksight_reader
-from .model import Environment, MigrationError, identifier
+from .model import Environment, MigrationError, SOURCE_PARAMETERS, athena_queries, identifier, planned_source_type, query_comparisons, source_destination
 
 
 DESCRIBE = {
@@ -25,7 +25,7 @@ def target_assets(plan):
         raise MigrationError("diff needs an asset inventory; regenerate the plan")
     overrides = plan["override_parameters"]
     prefix = overrides.get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources", "")
-    sources = {item["DataSourceId"]: item["DataSourceParameters"]["S3Parameters"]
+    sources = {item["DataSourceId"]: item["DataSourceParameters"]
                for item in overrides["DataSources"]}
     assets = []
     unknown = []
@@ -58,11 +58,6 @@ def target_assets(plan):
     return assets, unknown
 
 
-def manifest(params):
-    location = params.get("ManifestFileLocation")
-    return f"s3://{location['Bucket']}/{location['Key']}" if location else "(none)"
-
-
 def preview_target(plan, *, require_complete=False):
     target = Environment.parse(plan["target"], "target")
     assets, unknown = target_assets(plan)
@@ -81,13 +76,26 @@ def preview_target(plan, *, require_complete=False):
             lines.append(f"CREATE  {label}")
             continue
         lines.append(f"REPLACE {label}")
+        tables = plan.get("athena_tables", {}).get(params.get("DataSetId"))
+        if method == "describe_data_set" and tables:
+            current = athena_queries(response["DataSet"], target, {q["data_source"] for q in tables.values()},
+                                     dataset_id=params["DataSetId"], live=True, planned_ids=tables)
+            for _, comparison in query_comparisons(current, tables):
+                lines.append(f"  query (current -> planned): {comparison}")
         if planned is not None:
             source_type = response["DataSource"]["Type"]
-            mismatch = " (type mismatch)" if source_type != "S3" else ""
-            lines.append(f"  type: {source_type} -> S3{mismatch}")
-            current = response["DataSource"].get("DataSourceParameters", {}).get("S3Parameters", {})
-            lines.append(f"  manifest: {manifest(current)} -> {manifest(planned)}")
-            lines.append(f"  role: {current.get('RoleArn', '(none)')} -> {planned.get('RoleArn', '(unspecified)')}")
+            kind = planned_source_type(planned)
+            mismatch = " (type mismatch)" if source_type != kind else ""
+            lines.append(f"  type: {source_type} -> {kind}{mismatch}")
+            current = response["DataSource"].get("DataSourceParameters", {}).get(SOURCE_PARAMETERS.get(source_type), {})
+            destination = planned[SOURCE_PARAMETERS[kind]]
+            field = "work group" if kind == "ATHENA" else "manifest"
+            current_value = source_destination(source_type, current) if source_type in SOURCE_PARAMETERS else None
+            if mismatch:
+                field = "destination"
+            lines.append(f"  {field}: {current_value or '(none)'} -> "
+                         f"{source_destination(kind, destination)}")
+            lines.append(f"  role: {current.get('RoleArn', '(none)')} -> {destination.get('RoleArn', '(unspecified)')}")
     lines.extend(unknown)
     lines.append(f"Target preview for {target.account_id}/{target.region}: "
                  f"{created} create, {len(assets) - created} replace, {len(unknown)} unknown")

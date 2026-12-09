@@ -95,6 +95,25 @@ def manifest_parts(location):
     return bucket, key
 
 
+SOURCE_PARAMETERS = {"S3": "S3Parameters", "ATHENA": "AthenaParameters"}
+
+
+def planned_source_type(parameters):
+    for kind, key in SOURCE_PARAMETERS.items():
+        if set(parameters) == {key}:
+            return kind
+    raise MigrationError(f"data source parameters {sorted(parameters)} are not supported yet")
+
+
+def source_destination(kind, params):
+    if kind == "ATHENA":
+        return params.get("WorkGroup")
+    location = params.get("ManifestFileLocation") or {}
+    if location.get("Bucket") and location.get("Key"):
+        return f"s3://{location['Bucket']}/{location['Key']}"
+    return None
+
+
 def approval_mode(settings):
     mode = settings.get("approval", "signed")
     if mode not in ("signed", "none"):
@@ -102,10 +121,35 @@ def approval_mode(settings):
     return mode
 
 
+ATHENA_SETTINGS = ("athena_databases", "athena_custom_sql", "athena_shared_databases")
+DEFAULT_CATALOG = "AwsDataCatalog"
+
+
+def allowed_athena_databases(config):
+    values = config.get("athena_databases")
+    if not isinstance(values, list) or not values:
+        raise MigrationError("Athena bindings require a nonempty athena_databases list")
+    allowed = set()
+    for value in values:
+        parts = text(value, "athena_databases entry").split(".")
+        if len(parts) == 1:
+            parts.insert(0, DEFAULT_CATALOG)
+        if len(parts) != 2 or any(not part or part != part.strip() for part in parts):
+            raise MigrationError("athena_databases entries must be database or catalog.database")
+        allowed.add(tuple(part.casefold() for part in parts))
+    if "athena_custom_sql" in config and config["athena_custom_sql"] != "reviewed":
+        raise MigrationError('athena_custom_sql must be "reviewed"')
+    if "athena_shared_databases" in config and type(config["athena_shared_databases"]) is not bool:
+        raise MigrationError("athena_shared_databases must be a boolean")
+    return allowed
+
+
 def config_from(path):
+    raw = read_json(path)
+    athena_settings = {key for key in raw if key.startswith("athena_")} if isinstance(raw, dict) else set()
     config = object_fields(
-        read_json(path), "configuration", ("source", "target", "dashboard_ids", "bindings"),
-        ("prefix", "override_permissions", "staging_bucket", "approval"),
+        raw, "configuration", ("source", "target", "dashboard_ids", "bindings"),
+        ("prefix", "override_permissions", "staging_bucket", "approval", *athena_settings),
     )
     approval_mode(config)
     source = Environment.parse(config["source"], "source")
@@ -126,11 +170,22 @@ def config_from(path):
         raise MigrationError("dashboard_ids contains duplicates")
     bindings = config["bindings"]
     if not isinstance(bindings, dict) or not bindings:
-        raise MigrationError("bindings must map source data source IDs to S3 manifests")
+        raise MigrationError("bindings must map source data source IDs to target connection settings")
     for source_id, binding in bindings.items():
         identifier(source_id, "data source ID")
-        fields = object_fields(binding, f"binding {source_id}", ("manifest",), ("role_arn", "secret_arn"))
-        manifest_parts(fields["manifest"])
+        label = f"binding {source_id}"
+        if not isinstance(binding, dict):
+            raise MigrationError(f"{label} must be a JSON object")
+        kind = binding.get("type", "s3")
+        if kind == "s3":
+            fields = object_fields(binding, label, ("manifest",), ("type", "role_arn", "secret_arn"))
+            manifest_parts(fields["manifest"])
+        elif kind == "athena":
+            fields = object_fields(binding, label, ("work_group",), ("type", "role_arn"))
+            if not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", text(fields["work_group"], "work_group")):
+                raise MigrationError(f"{label}: invalid Athena work_group name")
+        else:
+            raise MigrationError(f"{label}: type {kind!r} is not supported yet")
         for field, service in (("role_arn", "iam"), ("secret_arn", "secretsmanager")):
             if field in fields:
                 role = text(fields[field], field).split(":", 5)
@@ -140,6 +195,13 @@ def config_from(path):
                     raise MigrationError(f"{field} for {source_id} must be an IAM role ARN")
                 if field == "secret_arn" and not role[5].startswith("secret:"):
                     raise MigrationError(f"{field} for {source_id} must be a Secrets Manager secret ARN")
+    if any(binding.get("type") == "athena" for binding in bindings.values()):
+        unknown = athena_settings.difference(ATHENA_SETTINGS)
+        if unknown:
+            raise MigrationError(f"configuration: unknown fields {sorted(unknown)}")
+        allowed_athena_databases(config)
+    elif athena_settings:
+        raise MigrationError("athena_* settings require at least one Athena binding")
     if "override_permissions" in config and not isinstance(config["override_permissions"], dict):
         raise MigrationError("override_permissions must use AWS OverridePermissions JSON")
     if "staging_bucket" in config:
@@ -174,6 +236,61 @@ def dataset_links(dataset, environment, *, live=False):
         {resource_id(arn, "dataset", environment) for arn in parents},
         {resource_id(arn, "datasource", environment) for arn in references(dataset, source_key)},
     )
+
+
+def athena_queries(dataset, environment, sources, *, dataset_id, live=False, prefix="", planned_ids=()):
+    """Index query definitions by physical table ID so swaps and duplicates remain visible."""
+    def field(name):
+        return name[0].upper() + name[1:] if live else name
+
+    queries = {}
+    for table_id, physical in sorted(dataset.get(field("physicalTableMap"), {}).items()):
+        for shape, table in physical.items():
+            if shape not in (field("relationalTable"), field("customSql")):
+                for arn in references(table, field("dataSourceArn")):
+                    if resource_id(arn, "datasource", environment) in sources:
+                        raise MigrationError(f"physical table {table_id}: unsupported Athena query shape {shape}")
+                continue
+            if table is None:
+                continue
+            source = resource_id(table.get(field("dataSourceArn")), "datasource", environment)
+            if source not in sources and table_id not in planned_ids:
+                continue
+            context = f"dataset {dataset_id}, physical table {table_id}"
+            query = {"data_source": prefix + source}
+            if shape == field("customSql"):
+                sql = table.get(field("sqlQuery"))
+                if not isinstance(sql, str) or not sql.strip():
+                    raise MigrationError(f"{context}: Athena custom SQL (sqlQuery) is missing or invalid")
+                query["custom_sql_sha256"] = hashlib.sha256(sql.encode("utf-8")).hexdigest()
+            else:
+                for key, attribute, label in (("catalog", "catalog", "Athena catalog"),
+                                              ("database", "schema", "Athena database (schema)"),
+                                              ("table", "name", "Athena table name")):
+                    value = table.get(field(attribute), DEFAULT_CATALOG if key == "catalog" else None)
+                    if value is None:
+                        raise MigrationError(f"{context}: {label} is missing")
+                    query[key] = text(value, f"{context}: {label}")
+            queries[table_id] = query
+    return queries
+
+
+def query_label(query, *, short=False):
+    if query is None:
+        return "(none)"
+    if "custom_sql_sha256" in query:
+        digest = query["custom_sql_sha256"]
+        return "custom SQL " + (digest[:12] if short else digest)
+    return f"{query['catalog']}.{query['database']}.{query['table']}"
+
+
+def query_comparisons(actual, planned):
+    def describe(query):
+        return f"{query_label(query)} [{query['data_source']}]" if query else "(none)"
+
+    for table_id in sorted(actual.keys() | planned.keys()):
+        current, expected = actual.get(table_id), planned.get(table_id)
+        yield current == expected, f"{table_id}: {describe(current)} -> {describe(expected)}"
 
 
 def walk_paths(dataset_ids, links):
@@ -347,13 +464,19 @@ def build_plan(bundle, config):
     overrides = {}
     api_entries = []
     for source_id, binding in sorted(config["bindings"].items()):
-        if assets["datasource"][source_id].get("type") != "S3":
-            raise MigrationError(f"data source {source_id}: this tool supports S3 manifest sources only")
-        bucket, key = manifest_parts(binding["manifest"])
-        s3_params = {"ManifestFileLocation": {"Bucket": bucket, "Key": key}}
+        kind = assets["datasource"][source_id].get("type")
+        if kind not in SOURCE_PARAMETERS:
+            raise MigrationError(f"data source {source_id}: type {kind!r} is not supported yet")
+        if binding.get("type", "s3") != kind.lower():
+            raise MigrationError(f"binding {source_id} must match bundle data source type {kind}")
+        if kind == "ATHENA":
+            connection = {"WorkGroup": binding["work_group"]}
+        else:
+            bucket, key = manifest_parts(binding["manifest"])
+            connection = {"ManifestFileLocation": {"Bucket": bucket, "Key": key}}
         if "role_arn" in binding:
-            s3_params["RoleArn"] = binding["role_arn"]
-        params = {"S3Parameters": s3_params}
+            connection["RoleArn"] = binding["role_arn"]
+        params = {SOURCE_PARAMETERS[kind]: connection}
         entry = {"DataSourceId": prefix + source_id, "DataSourceParameters": params}
         if "secret_arn" in binding:
             entry["Credentials"] = {"SecretArn": binding["secret_arn"]}
@@ -362,7 +485,8 @@ def build_plan(bundle, config):
     if len(api_entries) > 50:
         raise MigrationError("AWS allows up to 50 data source overrides per import")
     _, findings = check_bundle(
-        assets, overrides, {binding["manifest"] for binding in config["bindings"].values()}
+        assets, overrides, {b["manifest"] for b in config["bindings"].values() if "manifest" in b},
+        {b["work_group"] for b in config["bindings"].values() if "work_group" in b},
     )
     if findings:
         raise MigrationError("preflight failed: " + "; ".join(findings))
@@ -383,15 +507,46 @@ def build_plan(bundle, config):
             [resource_id(arn, "dataset", source) for arn in references(dashboard, "dataSetArn")], links
         )
         if not paths:
-            raise MigrationError(f"dashboard {dashboard_id} has no S3 binding to verify")
+            raise MigrationError(f"dashboard {dashboard_id} has no data source binding to verify")
         seen_sources.update(path[-1] for path in paths)
-        expected[prefix + dashboard_id] = [
-            {"path": [prefix + asset_id for asset_id in path],
-             "manifest": config["bindings"][path[-1]]["manifest"]}
-            for path in paths
-        ]
+        bindings = []
+        for path in paths:
+            binding = config["bindings"][path[-1]]
+            expected_binding = {"path": [prefix + asset_id for asset_id in path]}
+            if binding.get("type") == "athena":
+                expected_binding.update(type="athena", work_group=binding["work_group"])
+            else:
+                expected_binding["manifest"] = binding["manifest"]
+            bindings.append(expected_binding)
+        expected[prefix + dashboard_id] = bindings
     if seen_sources != set(config["bindings"]):
         raise MigrationError("bundle contains data sources outside the selected dashboard paths")
+    athena_sources = {key for key, binding in config["bindings"].items() if binding.get("type") == "athena"}
+    athena_tables = {}
+    if athena_sources:
+        allowed = allowed_athena_databases(config)
+        for dataset_id in sorted(seen_datasets):
+            dataset = assets["dataset"][dataset_id]
+            queries = athena_queries(dataset, source, athena_sources, dataset_id=dataset_id, prefix=prefix)
+            _, linked = dataset_links(dataset, source)
+            if {q["data_source"] for q in queries.values()} != {prefix + key for key in linked & athena_sources}:
+                raise MigrationError(f"dataset {dataset_id}: unrecognized Athena physical table format")
+            for query in queries.values():
+                if "custom_sql_sha256" in query:
+                    if config.get("athena_custom_sql") != "reviewed":
+                        raise MigrationError(f'dataset {dataset_id} requires athena_custom_sql: "reviewed"')
+                    if source.key() == target.key() and not config.get("athena_shared_databases"):
+                        raise MigrationError(f"dataset {dataset_id}: custom SQL in the same account and region "
+                                             "queries the source databases; set athena_shared_databases: true")
+                    continue
+                database = (query["catalog"], query["database"])
+                if tuple(part.casefold() for part in database) not in allowed:
+                    raise MigrationError(f"dataset {dataset_id}: database {'.'.join(database)} is not allowed")
+                if source.key() == target.key() and not config.get("athena_shared_databases"):
+                    raise MigrationError(f"dataset {dataset_id}: sharing source database {'.'.join(database)} "
+                                         "requires athena_shared_databases: true")
+            if queries:
+                athena_tables[prefix + dataset_id] = queries
     schedule_parents = {}
     inventory = inspect_bundle_inventory(
         bundle, seen_datasets, local_prefix=prefix if source.key() == target.key() else "",
@@ -414,6 +569,9 @@ def build_plan(bundle, config):
         "expected_bindings": expected,
         "planned_assets": inventory,
     }
+    if athena_sources:
+        payload["athena_tables"] = athena_tables
+        payload.update({key: config[key] for key in ATHENA_SETTINGS if key in config})
     if schedule_parents:
         payload["refresh_schedule_datasets"] = schedule_parents
     for key in ("override_permissions", "staging_bucket"):
@@ -432,11 +590,19 @@ def load_plan(path):
         raise MigrationError("plan is unsupported or changed after creation; generate it again")
     required = {"schema_version", "created_at", "source", "target", "bundle_sha256",
                 "override_parameters", "expected_bindings"}
-    optional = {"override_permissions", "staging_bucket", "nonce", "planned_assets", "approval", "refresh_schedule_datasets"}
+    optional = {"override_permissions", "staging_bucket", "nonce", "planned_assets", "approval", "refresh_schedule_datasets",
+                "athena_tables", *ATHENA_SETTINGS}
     extra = payload.keys() - required - optional
     if extra:
         raise MigrationError(f"plan contains unknown fields {sorted(extra)} from a different version; "
                              "regenerate the plan with the version used for apply")
     object_fields(payload, "plan", required, optional)
     approval_mode(plan)
+    for bindings in plan["expected_bindings"].values():
+        for binding in bindings:
+            if binding.get("type") == "athena":
+                dataset, source = binding["path"][-2:]
+                queries = plan.get("athena_tables", {}).get(dataset, {})
+                if not any(q["data_source"] == source for q in queries.values()) or not plan.get("athena_databases"):
+                    raise MigrationError("regenerate the Athena plan with athena_databases to review its queries")
     return plan
