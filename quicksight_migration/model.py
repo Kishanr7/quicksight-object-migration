@@ -326,7 +326,21 @@ def plan_digest(payload):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", schedule_parents=None, restore=False):
+def sorted_grants(grants, name):
+    if not isinstance(grants, list):
+        raise MigrationError(f"{name}: permissions must be a list")
+    result = []
+    for grant in grants:
+        object_fields(grant, f"{name} grant", ["principal", "actions"])
+        actions = grant["actions"]
+        if not isinstance(actions, list) or not actions:
+            raise MigrationError(f"{name}: grant actions must be a nonempty list")
+        result.append({"principal": text(grant["principal"], "principal"),
+                       "actions": sorted(text(action, "action") for action in actions)})
+    return sorted(result, key=lambda grant: (grant["principal"], grant["actions"]))
+
+
+def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", schedule_parents=None, restore_permissions=None):
     """Reject unreviewed datasets and embedded permissions in any bundle asset."""
     inventory = []
     dataset_entries = set()
@@ -350,7 +364,12 @@ def inspect_bundle_inventory(bundle, selected_datasets, *, local_prefix="", sche
             sharing = asset.get("linkSharingConfiguration", {})
             if not isinstance(sharing, dict):
                 raise MigrationError(f"{name} has invalid linkSharingConfiguration")
-            if not restore and (asset.get("permissions") or sharing.get("permissions")):
+            if restore_permissions is not None:
+                restore_permissions[name] = {
+                    "permissions": sorted_grants(asset.get("permissions", []), name),
+                    "link_sharing": sorted_grants(sharing.get("permissions", []), name),
+                }
+            elif asset.get("permissions") or sharing.get("permissions"):
                 raise MigrationError(f"{name} includes source permissions; re-export without permissions")
             if schedule_parents is not None and name.partition("/")[0].lower() == "refreshschedule":
                 parent = asset.get("dataSetId")

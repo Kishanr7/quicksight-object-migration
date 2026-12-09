@@ -67,6 +67,7 @@ def parser():
     apply.add_argument("--unsigned-plan-id", help="reviewed plan ID for an explicitly unsigned deployment")
     verify = commands.add_parser("verify", help="verify the target and optionally refresh SPICE datasets")
     verify.add_argument("--plan", required=True, type=Path)
+    verify.add_argument("--allow-extra-grants", action="store_true", help="warn about extra grants on restored assets")
     verify.add_argument("--refresh", action="store_true", help="start or resume a full refresh of verified SPICE datasets")
     verify.add_argument("--refresh-attempt", type=int, help="positive ingestion attempt number with --refresh (default: 1)")
     for command in (export, apply, verify):
@@ -131,6 +132,12 @@ def main(argv=None):
             ):
                 print("WARNING: athena_shared_databases has no effect across accounts or regions.")
             if args.command == "restore-plan":
+                print("Grants restored from backup:")
+                for label, scopes in sorted(plan["restore"]["permissions"].items()):
+                    print(f"  {label}" + ("" if any(scopes.values()) else ": no grants"))
+                    for scope, grants in scopes.items():
+                        for grant in grants:
+                            print(f"    {scope}: {grant['principal']} {', '.join(grant['actions'])}")
                 for entry in plan["restore"]["left_in_place"]:
                     print(f"  left in place: {entry}")
                 for binding in plan["override_parameters"].get("DataSources", []):
@@ -174,7 +181,8 @@ def main(argv=None):
                 print_verified(plan, checked)
             else:
                 verify_plan(plan, refresh=args.refresh, timeout=args.timeout, interval=args.poll_interval,
-                            attempt=args.refresh_attempt or 1, on_verified=print_verified)
+                            attempt=args.refresh_attempt or 1, on_verified=print_verified,
+                            allow_extra_grants=args.allow_extra_grants)
     except ClientError as exc:
         print(f"qs-migrate: AWS {exc.operation_name}: {exc.response['Error']['Code']}", file=sys.stderr)
         return 1

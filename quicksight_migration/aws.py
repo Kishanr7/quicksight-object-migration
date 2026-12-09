@@ -401,19 +401,30 @@ def verify_bindings(client, target, expected, *, roles=None, athena_tables=None,
     return checked
 
 
+def live_permissions(client, target, kind, stem, operation, asset_id):
+    request = {"AwsAccountId": target.account_id, f"{stem}Id": asset_id}
+    grants = {"Permissions": set(), "LinkSharingConfiguration": set()}
+    while True:
+        response = getattr(client, operation)(**request)
+        arn_key = "Arn" if kind == "folder" else f"{stem}Arn"
+        if resource_id(response[arn_key], kind, target) != asset_id:
+            raise MigrationError(f"AWS returned unexpected permissions for {kind} {asset_id}")
+        for scope, actual in grants.items():
+            parent = response.get(scope, {}) if scope == "LinkSharingConfiguration" else response
+            actual.update((grant["Principal"], action)
+                          for grant in parent.get("Permissions", []) for action in grant["Actions"])
+        if not response.get("NextToken"):
+            return grants
+        request["NextToken"] = response["NextToken"]
+
+
 def verify_permissions(client, target, rules):
     failures = []
     for (group, asset_id), scopes in sorted(rules.items()):
         kind, stem, operation = PERMISSION_ASSETS[group]
-        response = getattr(client, operation)(AwsAccountId=target.account_id, **{f"{stem}Id": asset_id})
-        if resource_id(response[f"{stem}Arn"], kind, target) != asset_id:
-            raise MigrationError(f"AWS returned unexpected permissions for {kind} {asset_id}")
+        grants = live_permissions(client, target, kind, stem, operation, asset_id)
         for scope, expected in sorted(scopes.items()):
-            parent = response.get(scope, {}) if scope == "LinkSharingConfiguration" else response
-            actual = {
-                (grant["Principal"], action)
-                for grant in parent.get("Permissions", []) for action in grant["Actions"]
-            }
+            actual = grants[scope]
             if actual != expected:
                 missing, extra = len(expected - actual), len(actual - expected)
                 failures.append(f"{kind} {asset_id} {scope}: {missing} missing, {extra} unexpected grants")
@@ -421,13 +432,14 @@ def verify_permissions(client, target, rules):
         raise MigrationError("permission verification failed: " + "; ".join(failures))
 
 
-def verify_plan(plan, *, refresh=False, timeout=900, interval=5, attempt=1, on_verified=None):
+def verify_plan(plan, *, refresh=False, timeout=900, interval=5, attempt=1, on_verified=None, allow_extra_grants=False):
     target = Environment.parse(plan["target"], "target")
     permissions = permission_rules(plan, target)
     session = connect(target)
     reader = quicksight_reader(session)
     refresh_inputs = {} if refresh else None
-    checked = verify_deployment(reader, target, plan, permissions, refresh_inputs=refresh_inputs)
+    checked = verify_deployment(reader, target, plan, permissions, refresh_inputs=refresh_inputs,
+                                allow_extra_grants=allow_extra_grants)
     if on_verified is not None:
         on_verified(plan, checked)
     if refresh:
@@ -436,10 +448,10 @@ def verify_plan(plan, *, refresh=False, timeout=900, interval=5, attempt=1, on_v
     return checked
 
 
-def verify_deployment(client, target, plan, permissions, *, refresh_inputs=None):
+def verify_deployment(client, target, plan, permissions, *, refresh_inputs=None, allow_extra_grants=False):
     if "restore" in plan:
         from .backup import verify_restore
-        return verify_restore(client, target, plan, refresh_inputs)
+        return verify_restore(client, target, plan, refresh_inputs, allow_extra_grants=allow_extra_grants)
     roles = {}
     for override in plan["override_parameters"]["DataSources"]:
         parameters = override["DataSourceParameters"]

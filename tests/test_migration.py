@@ -91,6 +91,27 @@ class BackupBindingTests(unittest.TestCase):
         source["credentials"] = {"secretArn": secret}
         self.assertEqual(backed_up_binding("sales", source)["Credentials"], {"SecretArn": secret})
 
+    def test_athena_restore_verifies_planned_workgroup_and_role(self):
+        from quicksight_migration.backup import verify_restore
+        client = aws_client("quicksight")
+        target = Environment(TARGET, REGION)
+        label = "datasource/queries"
+        source = arn("datasource", "queries", TARGET)
+        role = f"arn:aws:iam::{TARGET}:role/analytics"
+        connection = {"WorkGroup": "analytics", "RoleArn": role}
+        request = {"AwsAccountId": TARGET, "DataSourceId": "queries"}
+        plan = {"planned_assets": [label + ".json"], "override_parameters": {"DataSources": [
+            {"DataSourceId": "queries", "DataSourceParameters": {"AthenaParameters": connection}}]},
+            "restore": {"exported_assets": {label: source},
+                        "permissions": {label: {"permissions": [], "link_sharing": []}}}}
+        for change in ({"WorkGroup": "other"}, {"RoleArn": role + "-other"}):
+            with self.subTest(change=change), Stubber(client) as stub:
+                stub.add_response("describe_data_source", {"DataSource": {
+                    "Arn": source, "Type": "ATHENA", "Status": "UPDATE_SUCCESSFUL",
+                    "DataSourceParameters": {"AthenaParameters": {**connection, **change}}}}, request)
+                with self.assertRaisesRegex(MigrationError, "binding differs from backup"):
+                    verify_restore(client, target, plan, None)
+
     def test_partial_schedule_restore_verifies_its_recorded_arn(self):
         from quicksight_migration.backup import verify_restore
         client = aws_client("quicksight")
@@ -99,7 +120,8 @@ class BackupBindingTests(unittest.TestCase):
         schedule = arn("dataset", "sales/refresh-schedule/nightly", TARGET)
         entry = "refreshSchedule/nightly.json"
         plan = {"planned_assets": [entry], "override_parameters": {}, "refresh_schedule_datasets": {entry: "sales"},
-                "restore": {"exported_assets": {label: schedule}}}
+                "restore": {"exported_assets": {label: schedule},
+                            "permissions": {label: {"permissions": [], "link_sharing": []}}}}
         with Stubber(client) as stub:
             stub.add_response("describe_refresh_schedule", {"Arn": schedule},
                               {"AwsAccountId": TARGET, "DataSetId": "sales", "ScheduleId": "nightly"})

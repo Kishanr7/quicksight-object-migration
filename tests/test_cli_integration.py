@@ -86,6 +86,7 @@ class Sandbox(ThreadingHTTPServer):
         self.download_redirect = None
         self.source_account = SOURCE
         self.permission_drift = False
+        self.restored_dashboard_grants = {}
         self.throttled_reads = 0
         self.deploy_prefixes = {TARGET_KEY: ""}
         self.approval_keys = {TRUSTED_KEY: TARGET_KEY}
@@ -263,6 +264,8 @@ class Handler(BaseHTTPRequestHandler):
                     {"Principal": principal, "Actions": grant["Actions"]}
                     for principal in grant.get("Principals", [])
                 ]}
+        if resource == "dashboards":
+            result.update(self.server.restored_dashboard_grants)
         if self.server.permission_drift and resource == "dashboards":
             result["Permissions"].append({
                 "Principal": arn("group", "default/unreviewed", TARGET), "Actions": ["quicksight:QueryDashboard"],
@@ -391,6 +394,8 @@ class Handler(BaseHTTPRequestHandler):
                 }})
             params = connections[asset_id]["S3Parameters"]
             location = params["ManifestFileLocation"].copy()
+            if self.server.drift == "restore-manifest":
+                location["Bucket"] = PROD
             if self.server.drift == "manifest":
                 location["Bucket"] = DEV
             return self.respond({"DataSource": {
@@ -507,10 +512,11 @@ class WireTests(unittest.TestCase):
         self.plan_bundle()
         self.sign()
 
-    def prepare_partial_backup(self):
+    def prepare_partial_backup(self, *, dashboard=None):
         self.prepare()
         self.generate_plan()
         assets = fixture_assets(TARGET)
+        assets["dashboard/operations"].update(dashboard or {})
         self.server.preexisting = {
             ("dashboards", "operations"): {"Dashboard": {"Arn": arn("dashboard", "operations", TARGET),
                                                         "Version": {"VersionNumber": 7}}},
@@ -553,6 +559,61 @@ class WireTests(unittest.TestCase):
         self.assertEqual(params["DataSources"][0]["DataSourceParameters"]["S3Parameters"]
                          ["ManifestFileLocation"]["Bucket"], DEV)
 
+    def test_required_backup_is_reused_after_refused_import(self):
+        directory = self.prepare_partial_backup()
+        self.env["QS_MIGRATE_REQUIRE_BACKUP"] = "1"
+        self.server.import_error = ("AccessDeniedException", 403)
+        self.apply("--backup", directory, fail="AccessDeniedException")
+        manifest, = directory.glob("*.json")
+        original = json.loads(manifest.read_text())
+        self.server.import_error = None
+        for change in ({"plan_id": "other"}, {"bundle_sha256": "0"*64}, {"target": self.settings["source"]}):
+            manifest.write_text(json.dumps({**original, **change}))
+            self.apply("--backup", directory, fail="exists but does not match this plan")
+        manifest.write_text(json.dumps(original))
+        self.server.preexisting["data-sets", "base"] = {"DataSet": {"Arn": arn("dataset", "base", TARGET)}}
+        self.apply("--backup", directory, fail="target changed since the backup")
+        del self.server.preexisting["data-sets", "base"]
+        self.assertEqual(len(self.server.calls("import")), 1)
+        result = self.apply("--backup", directory)
+        self.assertIn("Reusing backup", result.stdout)
+        self.assertRegex(result.stdout, r"sha256 [0-9a-f]{64} \(taken .*\+00:00\)")
+        self.assertEqual(len(self.server.calls("backup-export")), 1)
+        self.assertEqual(len(self.server.calls("import")), 2)
+
+    def test_restore_reviews_and_verifies_direct_and_link_grants(self):
+        principal = arn("group", "default/users", TARGET)
+        action = "quicksight:QueryDashboard"
+        grant = {"principal": principal, "actions": [action]}
+        directory = self.prepare_partial_backup(dashboard={
+            "permissions": [grant], "linkSharingConfiguration": {"permissions": [grant]}})
+        self.apply("--backup", directory)
+        archive, = directory.glob("*.qs")
+        plan = self.root / "restore.plan"
+        result = self.run_cli("restore-plan", "--backup", archive, "--config", self.config, "--output", plan)
+        for line in ("Grants restored from backup:", "datasource/sales: no grants",
+                     f"permissions: {principal} {action}", f"link_sharing: {principal} {action}"):
+            self.assertIn(line, result.stdout)
+        reviewed = json.loads(plan.read_text())
+        reviewed["restore"]["permissions"]["dashboard/operations"]["permissions"] = []
+        tampered = self.root / "tampered.plan"
+        tampered.write_text(json.dumps(reviewed))
+        self.run_cli("verify", "--plan", tampered, fail="changed after creation")
+        self.bundle, self.plan, self.approval = archive, plan, self.root / "restore.approval"
+        self.sign()
+        self.apply(fail="missing restored grant")
+        live = {"Principal": principal, "Actions": [action]}
+        self.server.restored_dashboard_grants = {"Permissions": [live]}
+        self.run_cli("verify", "--plan", plan, "--allow-extra-grants", fail="link_sharing: missing restored grant")
+        self.server.restored_dashboard_grants["LinkSharingConfiguration"] = {"Permissions": [live]}
+        self.server.permission_drift = True
+        self.run_cli("verify", "--plan", plan, fail="extra grant not in backup")
+        self.server.drift = "data-role"  # AWS returns a RoleArn the archived binding did not set.
+        result = self.run_cli("verify", "--plan", plan, "--allow-extra-grants")
+        self.assertIn("WARNING: dashboard/operations permissions: extra grant not in backup", result.stderr)
+        self.server.drift = "restore-manifest"
+        self.run_cli("verify", "--plan", plan, "--allow-extra-grants", fail="binding differs from backup")
+
     def test_backup_policy_and_empty_target(self):
         self.prepare()
         self.generate_plan()
@@ -576,7 +637,7 @@ class WireTests(unittest.TestCase):
         for suffix in ("qs", "json"):
             path = directory / f"{plan_id}.backup.{suffix}"
             path.write_bytes(b"original")
-            self.apply("--backup", directory, fail="backup already exists")
+            self.apply("--backup", directory, fail="exists but does not match this plan")
             self.assertEqual(path.read_bytes(), b"original")
             path.unlink()
         self.assertEqual(len(self.server.calls("backup-export")), 1)

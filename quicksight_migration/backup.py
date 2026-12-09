@@ -2,15 +2,18 @@
 import json
 import os
 import secrets
+import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+from zipfile import BadZipFile
 
-from .aws import export_assets, private_opener
+from .aws import export_assets, live_permissions, private_opener
 from .model import (
-    BODY_LIMIT, Environment, MigrationError, SOURCE_PARAMETERS, approval_mode, athena_queries,
+    BODY_LIMIT, PERMISSION_ASSETS, Environment, MigrationError, SOURCE_PARAMETERS, approval_mode, athena_queries,
     bundle_digest, dataset_links, inspect_bundle_inventory, object_fields, plan_digest,
-    read_json, resource_id, text,
+    read_json, resource_id, source_destination, planned_source_type, text,
 )
 from .preflight import load_bundle, manifest_location, references
 from .preview import describe_target, target_assets
@@ -38,9 +41,24 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     archive = directory / (plan["plan_id"] + ".backup.qs")
     sidecar = archive.with_suffix(".json")
-    for path in (archive, sidecar):
-        if os.path.lexists(path):
-            raise MigrationError(f"backup already exists: {path}")
+    previous = None
+    if os.path.lexists(archive) or os.path.lexists(sidecar):
+        try:
+            if not archive.is_file() or not sidecar.is_file():
+                raise ValueError("incomplete backup")
+            previous = read_json(sidecar)
+            if (previous["plan_id"] != plan["plan_id"] or previous["target"] != plan["target"]
+                    or previous.get("staging_bucket") != plan.get("staging_bucket")):
+                raise ValueError("different plan or target")
+            if (not isinstance(previous["exported_assets"], dict)
+                    or not isinstance(previous["left_in_place"], list)
+                    or not all(isinstance(label, str) for label in previous["left_in_place"])):
+                raise ValueError("invalid backup inventory")
+            restore_payload(archive, previous, target, plan)
+            taken = datetime.fromtimestamp(previous["exported_at"], timezone.utc).isoformat()
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, BadZipFile) as exc:
+            raise MigrationError(f"backup {archive} exists but does not match this plan; "
+                                 "move it aside or use another --backup directory") from exc
     assets, unknown = target_assets(plan)
     if unknown:
         raise MigrationError("; ".join(unknown))
@@ -51,8 +69,13 @@ def backup_target(directory, plan, target, client, reader, timeout, interval):
             created.append(label)
             continue
         found[label] = asset_arn(response, label, target)
-        if method == "describe_dashboard":
+        if previous is None and method == "describe_dashboard":
             versions[label] = response["Dashboard"]["Version"]["VersionNumber"]
+    if previous is not None:
+        if found != previous["exported_assets"] or sorted(created) != sorted(previous["left_in_place"]):
+            raise MigrationError("target changed since the backup; use another --backup directory")
+        print(f"Reusing backup {archive} sha256 {previous['bundle_sha256']} (taken {taken})", flush=True)
+        return
     if not found:
         print("No existing target assets to back up", flush=True)
         return
@@ -113,7 +136,8 @@ def restore_payload(bundle, metadata, target, config):
         raise MigrationError("backup sha256 differs from the recorded export")
     assets = load_bundle(bundle, require_dashboard=False)
     parents = {}
-    inventory = inspect_bundle_inventory(bundle, assets["dataset"], schedule_parents=parents, restore=True)
+    grants = {}
+    inventory = inspect_bundle_inventory(bundle, assets["dataset"], schedule_parents=parents, restore_permissions=grants)
     bindings = [backed_up_binding(key, source) for key, source in sorted(assets["datasource"].items())]
     restore = {"forward_plan_id": metadata["plan_id"], "left_in_place": metadata["left_in_place"],
                "exported_assets": metadata["exported_assets"], "dashboard_versions": metadata["dashboard_versions"],
@@ -144,6 +168,15 @@ def restore_payload(bundle, metadata, target, config):
     entries, unknown = target_assets(payload)
     if unknown or {label for label, *_ in entries} != set(metadata["exported_assets"]):
         raise MigrationError("backup inventory differs from exported assets")
+    restore["permissions"] = {}
+    for label, *_ in entries:
+        kind, _, resource = label.partition("/")
+        asset_id = resource.rsplit("/", 1)[-1]
+        scopes = grants[f"{kind}/{asset_id}.json"]
+        if (scopes["permissions"] and kind.lower() not in PERMISSION_READERS
+                or scopes["link_sharing"] and kind.lower() != "dashboard"):
+            raise MigrationError(f"{label}: cannot verify embedded permissions")
+        restore["permissions"][label] = scopes
     for label, arn in metadata["exported_assets"].items():
         asset_arn({"Arn": arn}, label, target)
     return payload
@@ -173,20 +206,57 @@ def validate_restore(bundle, plan):
             raise MigrationError(f"restore plan {key} differs from backup")
 
 
-def verify_restore(client, target, plan, refresh_inputs):
+PERMISSION_READERS = {kind: (stem, operation) for kind, stem, operation in PERMISSION_ASSETS.values()}
+PERMISSION_READERS.update({
+    "analysis": ("Analysis", "describe_analysis_permissions"),
+    "folder": ("Folder", "describe_folder_permissions"),
+    "topic": ("Topic", "describe_topic_permissions"),
+})
+
+
+def verify_restore_grants(client, target, permissions, allow_extra):
+    failures = []
+    for label, scopes in sorted(permissions.items()):
+        kind, _, asset_id = label.partition("/")
+        kind = kind.lower()
+        if kind not in PERMISSION_READERS:
+            continue
+        stem, operation = PERMISSION_READERS[kind]
+        actual = live_permissions(client, target, kind, stem, operation, asset_id)
+        for scope, api_scope in (("permissions", "Permissions"), ("link_sharing", "LinkSharingConfiguration")):
+            expected = {(grant["principal"], action) for grant in scopes[scope] for action in grant["actions"]}
+            for principal, action in sorted(expected - actual[api_scope]):
+                failures.append(f"{label} {scope}: missing restored grant {principal} {action}")
+            for principal, action in sorted(actual[api_scope] - expected):
+                message = f"{label} {scope}: extra grant not in backup: {principal} {action}"
+                if allow_extra:
+                    print(f"WARNING: {message}", file=sys.stderr)
+                else:
+                    failures.append(message)
+    if failures:
+        raise MigrationError("permission verification failed: " + "; ".join(failures))
+
+
+def verify_restore(client, target, plan, refresh_inputs, *, allow_extra_grants=False):
     entries, unknown = target_assets(plan)
     if unknown:
         raise MigrationError("; ".join(unknown))
     restore = plan["restore"]
+    if set(restore.get("permissions", {})) != {label for label, *_ in entries}:
+        raise MigrationError("regenerate the restore plan to review its grants")
     for label, method, params, binding in entries:
         response = describe_target(client, target, method, params)
         if response is None or asset_arn(response, label, target) != restore["exported_assets"][label]:
             raise MigrationError(f"restore verification failed for {label}")
         if method == "describe_data_source":
             source = response["DataSource"]
-            kind = source.get("Type")
+            kind = planned_source_type(binding)
+            field = SOURCE_PARAMETERS[kind]
+            planned = binding[field]
+            current = source.get("DataSourceParameters", {}).get(field, {})
             if (source.get("Status") not in {"CREATION_SUCCESSFUL", "UPDATE_SUCCESSFUL"}
-                    or SOURCE_PARAMETERS.get(kind) not in binding or source.get("DataSourceParameters") != binding):
+                    or kind != source.get("Type") or source_destination(kind, current) != source_destination(kind, planned)
+                    or "RoleArn" in planned and current.get("RoleArn") != planned["RoleArn"]):
                 raise MigrationError(f"{label}: restored data source binding differs from backup")
         elif method == "describe_dashboard":
             version = response["Dashboard"]["Version"]
@@ -206,4 +276,5 @@ def verify_restore(client, target, plan, refresh_inputs):
                 raise MigrationError(f"{label}: restored Athena queries differ")
             if refresh_inputs is not None:
                 refresh_inputs[key] = (data.get("ImportMode"), parents)
+    verify_restore_grants(client, target, restore["permissions"], allow_extra_grants)
     return len(entries)
