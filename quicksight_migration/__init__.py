@@ -1,1 +1,1 @@
-"""QuickSight asset promotion for S3-backed dashboards."""
+"""QuickSight asset promotion for S3 and Athena dashboards."""

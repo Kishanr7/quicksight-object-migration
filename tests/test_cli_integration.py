@@ -283,7 +283,9 @@ class Handler(BaseHTTPRequestHandler):
         for job in reversed(self.server.imports.values()):
             latest = job["OverrideParameters"]
             prefix = latest.get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources", "")
-            if asset_id in {prefix + name for name in SANDBOX_RESOURCES[resource][3]}:
+            connections = {item["DataSourceId"]: item["DataSourceParameters"] for item in latest["DataSources"]}
+            ids = connections if resource == "data-sources" else {prefix + name for name in SANDBOX_RESOURCES[resource][3]}
+            if asset_id in ids:
                 break
         else:
             return self.error("ResourceNotFoundException", 404)
@@ -302,12 +304,31 @@ class Handler(BaseHTTPRequestHandler):
             if asset_id == prefix + "sales":
                 data["LogicalTableMap"] = {"child": {"Source": {"DataSetArn": arn("dataset", prefix + "base", TARGET)}}}
             elif self.server.drift != "missing-path":
-                data["PhysicalTableMap"] = {"csv": {"S3Source": {
-                    "DataSourceArn": arn("datasource", prefix + "sales", TARGET)
-                }}}
+                data["PhysicalTableMap"] = {
+                    source_id: {"RelationalTable" if "AthenaParameters" in params else "S3Source": {
+                        "DataSourceArn": arn("datasource", source_id, TARGET)
+                    }} for source_id, params in connections.items()
+                }
             return self.respond({"DataSet": data})
         if resource == "data-sources":
-            params = latest["DataSources"][0]["DataSourceParameters"]["S3Parameters"]
+            if "AthenaParameters" in connections[asset_id]:
+                if self.server.drift == "source-type":
+                    return self.respond({"DataSource": {
+                        "Arn": arn("datasource", asset_id, TARGET), "Type": "S3", "Status": "CREATION_SUCCESSFUL",
+                        "DataSourceParameters": {"S3Parameters": {"ManifestFileLocation": {"Bucket": DEV, "Key": KEY}}},
+                    }})
+                athena = connections[asset_id]["AthenaParameters"].copy()
+                if self.server.drift == "work-group":
+                    athena["WorkGroup"] = "old-group"
+                if self.server.drift == "data-role":
+                    athena.pop("RoleArn", None)
+                return self.respond({"DataSource": {
+                    "Arn": arn("datasource", asset_id, TARGET),
+                    "Type": "ATHENA",
+                    "Status": "CREATION_SUCCESSFUL",
+                    "DataSourceParameters": {"AthenaParameters": athena},
+                }})
+            params = connections[asset_id]["S3Parameters"]
             location = params["ManifestFileLocation"].copy()
             if self.server.drift == "manifest":
                 location["Bucket"] = DEV
@@ -449,6 +470,40 @@ class WireTests(unittest.TestCase):
         self.assertIn("Verified 1 S3 manifest binding", result.stdout)
         self.assertEqual(len(self.server.calls("import")), 1)
         self.assertFalse(self.server.calls("kms-verify"))
+
+    def test_mixed_athena_and_s3_promotion_and_drift(self):
+        assets = fixture_assets()
+        assets["datasource/queries"] = {"dataSourceId": "queries", "type": "ATHENA",
+                                         "dataSourceParameters": {"athenaParameters": {"workGroup": "dev"}}}
+        assets["dataset/base"]["physicalTableMap"]["orders"] = {
+            "relationalTable": {"dataSourceArn": arn("datasource", "queries"), "name": "orders"}
+        }
+        role = f"arn:aws:iam::{TARGET}:role/athena-reader"
+        self.settings["bindings"]["queries"] = {"type": "athena", "work_group": "qa-queries", "role_arn": role}
+        self.settings["prefix"] = "qa-"
+        self.prepare(assets=assets)
+        self.export()
+        self.assertIn("Athena work group qa-queries", self.plan_bundle().stdout)
+        self.sign()
+        self.assertIn("Verified 2 data source binding", self.apply().stdout)
+        request, = self.server.calls("import")
+        entries = {e["DataSourceId"]: e for e in request["OverrideParameters"]["DataSources"]}
+        self.assertEqual(entries["qa-queries"]["DataSourceParameters"],
+                         {"AthenaParameters": {"WorkGroup": "qa-queries", "RoleArn": role}})
+        self.assertIn("S3Parameters", entries["qa-sales"]["DataSourceParameters"])
+        self.run_cli("verify", "--plan", self.plan)
+        self.server.drift = "work-group"
+        self.run_cli("verify", "--plan", self.plan, fail="expected qa-queries, found old-group")
+        preview = self.run_cli("diff", "--plan", self.plan).stdout
+        self.assertIn("work group: old-group -> qa-queries", preview)
+        self.assertIn(f"role: {role} -> {role}", preview)
+        self.server.drift = "data-role"
+        self.run_cli("verify", "--plan", self.plan, fail="ATHENA access role differs")
+        self.server.drift = "source-type"
+        self.run_cli("verify", "--plan", self.plan, fail="expected type ATHENA, found S3")
+        preview = self.run_cli("diff", "--plan", self.plan).stdout
+        self.assertIn(f"destination: s3://{DEV}/{KEY} -> qa-queries", preview)
+        self.assertEqual(len(self.server.calls("import")), 1)
 
     def test_online_plan_and_diff_preview_prefixed_assets(self):
         self.settings["prefix"] = "qa-"

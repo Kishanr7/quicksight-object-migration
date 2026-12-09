@@ -90,7 +90,9 @@ def main(argv=None):
             print(f"Bundle contains {len(plan['planned_assets'])} asset file(s).")
             for dashboard, bindings in sorted(plan["expected_bindings"].items()):
                 for binding in bindings:
-                    print(f"  {dashboard} -> {' -> '.join(binding['path'])}: {binding['manifest']}")
+                    destination = (f"Athena work group {binding['work_group']}"
+                                   if binding.get("type") == "athena" else binding["manifest"])
+                    print(f"  {dashboard} -> {' -> '.join(binding['path'])}: {destination}")
             if not args.offline:
                 sys.stdout.flush()
                 try:
@@ -124,7 +126,10 @@ def main(argv=None):
                 )
             else:
                 checked = verify_plan(plan)
-            print(f"Verified {checked} S3 manifest binding(s).")
+            has_athena = any(binding.get("type") == "athena"
+                             for bindings in plan["expected_bindings"].values() for binding in bindings)
+            label = "data source" if has_athena else "S3 manifest"
+            print(f"Verified {checked} {label} binding(s).")
             if "override_permissions" in plan:
                 print("Verified the approved QuickSight permission overrides.")
     except ClientError as exc:

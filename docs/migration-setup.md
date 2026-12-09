@@ -62,7 +62,7 @@ Use the same CLI version to plan and apply. Regenerate plans with unknown fields
 
 Start with [the cross-account config](../examples/migration.json). Set the
 source and target account IDs, regions, and profile names. Map each source data
-source ID to the target manifest URI and, when applicable, a destination
+source ID to its target S3 manifest URI or Athena workgroup and, when applicable, a destination
 `role_arn`. Use the destination account's QuickSight principal ARNs in
 `override_permissions`. Users and groups belong to the account's QuickSight
 identity region. When the target region is a different region, add
@@ -81,12 +81,29 @@ S3 access role, and the direct or link-sharing grants in the plan.
 Review group membership and access inherited from folders separately.
 [AWS asset bundle override behavior](https://docs.aws.amazon.com/quicksight/latest/developerguide/assetbundle-import.html#assetbundle-import-permissions)
 
+## Athena workgroups
+
+Create the target Athena SQL workgroup and make the catalog, database, tables,
+and query result location available to the QuickSight data access role.
+Keep dataset table references valid in the destination. The migration maps the
+data source's workgroup and optional role. It does not create Athena infrastructure
+or validate query results. Grant the deploy profile permission to pass the
+specified target role to QuickSight.
+
+For each Athena source ID use `{"type":"athena","work_group":"qa-analytics"}`
+and add `role_arn` when overriding the default role. The planner requires an exact
+source ID and connector type match for every source. S3 bindings still default to
+`s3` when the type is omitted. After import, apply and verify check the live Athena
+type, workgroup, and any configured role. The AWS connector also exposes Identity
+Center and consumer-account role chaining; these settings have no binding overrides
+in this version. [AWS Athena parameter reference](https://docs.aws.amazon.com/quicksight/latest/APIReference/API_AthenaParameters.html)
+
 ## Preview destination changes
 
 Run `qs-migrate diff --plan prod.plan.json` to check every planned destination
 ID using the target profile. The preview applies the configured prefix and
 reports CREATE or REPLACE. Existing data sources also show current and planned
-S3 manifest and role values. An unspecified planned role means the import
+S3 manifests or Athena workgroups and role values. An unspecified planned role means the import
 supplies no explicit role override. The counts describe the target at the time
 of the check. Rerun diff just before approval if the target may have changed.
 
@@ -99,7 +116,7 @@ Standalone `diff` requires target STS and Describe access. Only a resource-not-f
 response counts as CREATE. Credential, identity and service errors fail the command.
 An unsupported inventory entry is reported as UNKNOWN alongside the results for
 other assets. Any UNKNOWN makes diff exit nonzero. For existing data sources,
-diff shows the current type and flags a mismatch with the planned S3 type.
+diff shows the current type and flags a mismatch with the planned connector type.
 Refresh schedule lookup assumes `refreshSchedule/<id>.json` files containing
 `dataSetId` or `dataSetArn`. This assumption still needs checking against a real export.
 

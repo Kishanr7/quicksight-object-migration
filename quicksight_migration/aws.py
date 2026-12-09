@@ -27,6 +27,7 @@ from .approval import (
 from .model import (
     BODY_LIMIT, STAGED_LIMIT, PERMISSION_ASSETS, Environment, MigrationError, approval_mode, bundle_digest, dataset_links,
     inspect_bundle_inventory, permission_rules, plan_digest, resource_id, walk_paths,
+    SOURCE_PARAMETERS, planned_source_type, source_destination,
 )
 
 
@@ -336,10 +337,10 @@ def verify_bindings(client, target, expected, *, roles=None):
         actual_paths = set(walk_paths(
             [resource_id(arn, "dataset", target) for arn in version["DataSetArns"]], links
         ))
-        expected_paths = {tuple(binding["path"]): binding["manifest"] for binding in bindings}
+        expected_paths = {tuple(binding["path"]): binding for binding in bindings}
         for path in sorted(actual_paths - expected_paths.keys()):
             failures.append(f"dashboard {dashboard_id}: unexpected binding {' -> '.join(path)}")
-        for path, manifest in sorted(expected_paths.items()):
+        for path, binding in sorted(expected_paths.items()):
             label = f"dashboard {dashboard_id} -> {' -> '.join(path)}"
             if path not in actual_paths:
                 failures.append(f"{label}: planned binding is missing")
@@ -351,18 +352,19 @@ def verify_bindings(client, target, expected, *, roles=None):
                     raise MigrationError(f"AWS returned an unexpected data source for {source_id}")
                 if data.get("Status") not in {"CREATION_SUCCESSFUL", "UPDATE_SUCCESSFUL"}:
                     raise MigrationError(f"data source {source_id} is not healthy")
-                s3 = data.get("DataSourceParameters", {}).get("S3Parameters", {})
-                if roles and source_id in roles and s3.get("RoleArn") != roles[source_id]:
-                    raise MigrationError(f"{label}: S3 access role differs from the plan")
-                location = s3.get("ManifestFileLocation")
-                sources[source_id] = (
-                    f"s3://{location['Bucket']}/{location['Key']}"
-                    if data.get("Type") == "S3" and location and location.get("Bucket") and location.get("Key")
-                    else None
-                )
-            actual = sources[source_id]
-            if actual != manifest:
-                failures.append(f"{label}: expected {manifest}, found {actual or 'no S3 manifest'}")
+                sources[source_id] = data
+            data = sources[source_id]
+            kind = binding.get("type", "s3").upper()
+            if data.get("Type") != kind:
+                failures.append(f"{label}: expected type {kind}, found {data.get('Type')}")
+                continue
+            params = data.get("DataSourceParameters", {}).get(SOURCE_PARAMETERS[kind], {})
+            if roles and source_id in roles and params.get("RoleArn") != roles[source_id]:
+                raise MigrationError(f"{label}: {kind} access role differs from the plan")
+            actual = source_destination(kind, params)
+            destination = binding["work_group"] if kind == "ATHENA" else binding["manifest"]
+            if actual != destination:
+                failures.append(f"{label}: expected {destination}, found {actual or '(none)'}")
             else:
                 checked += 1
     if failures or not checked:
@@ -399,9 +401,10 @@ def verify_plan(plan):
 def verify_deployment(client, target, plan, permissions):
     roles = {}
     for override in plan["override_parameters"]["DataSources"]:
-        s3 = override["DataSourceParameters"]["S3Parameters"]
-        if "RoleArn" in s3:
-            roles[override["DataSourceId"]] = s3["RoleArn"]
+        parameters = override["DataSourceParameters"]
+        connection = parameters[SOURCE_PARAMETERS[planned_source_type(parameters)]]
+        if "RoleArn" in connection:
+            roles[override["DataSourceId"]] = connection["RoleArn"]
     checked = verify_bindings(client, target, plan["expected_bindings"], roles=roles)
     verify_permissions(client, target, permissions)
     return checked

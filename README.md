@@ -1,9 +1,9 @@
 # QuickSight Object Migration
 
-`qs-migrate` promotes S3-backed Amazon QuickSight dashboards between AWS
+`qs-migrate` promotes Amazon QuickSight dashboards backed by S3 or Athena between AWS
 environments. It exports dashboard dependencies, produces a reviewable plan,
 requires a signed approval by default before import, and reads back the published dashboard
-to verify its S3 manifest bindings.
+to verify its data source bindings.
 
 ## Install
 
@@ -21,7 +21,7 @@ python -m pip install quicksight-object-migration
 
 Copy [examples/migration.json](https://github.com/Kishanr7/quicksight-object-migration/blob/main/examples/migration.json) to `migration.json`.
 Set the source and target accounts, regions, profiles, and source dashboard
-IDs. Map each source data source ID to its exact target manifest URI.
+IDs. Map each source data source ID to its target S3 manifest or Athena SQL workgroup.
 See [Cross-account and same-account setup](https://github.com/Kishanr7/quicksight-object-migration/blob/main/docs/migration-setup.md) for role
 permissions and examples for QA and production in one account.
 
@@ -51,12 +51,26 @@ A read-back mismatch fails apply and leaves
 the job ID in the output. A successful AWS import with a read-back mismatch
 requires a corrective import. Verify is a read-only recheck.
 
+### Athena bindings
+
+Use a source ID as the key and specify the destination workgroup. The target
+IAM role is optional. Keep existing S3 entries in the same bindings object.
+
+```json
+{
+  "bindings": {
+    "orders": {"type": "athena", "work_group": "qa-analytics", "role_arn": "arn:aws:iam::111122223333:role/qs-athena"},
+    "sales": {"manifest": "s3://qa-sales/manifests/sales.json"}
+  }
+}
+```
+
 ### Preview destination changes
 
 Run `qs-migrate diff --plan prod.plan.json` to check every planned destination
 ID using the target profile. The preview applies the configured prefix and
 reports CREATE or REPLACE. Existing data sources also show current and planned
-S3 manifest and role values. An unspecified planned role means the import
+S3 manifests or Athena workgroups and role values. An unspecified planned role means the import
 supplies no explicit role override. The counts describe the target at the time
 of the check. Rerun diff just before approval if the target may have changed.
 
@@ -67,7 +81,7 @@ Standalone `diff` requires target STS and Describe access. Only a resource-not-f
 response counts as CREATE. Credential, identity and service errors fail the command.
 An unsupported inventory entry is reported as UNKNOWN alongside the results for
 other assets. Any UNKNOWN makes diff exit nonzero. For existing data sources,
-diff shows the current type and flags a mismatch with the planned S3 type.
+diff shows the current type and flags a mismatch with the planned connector type.
 Refresh schedule lookup assumes `refreshSchedule/<id>.json` files containing
 `dataSetId` or `dataSetArn`. This assumption still needs checking against a real export.
 
@@ -171,7 +185,7 @@ for runtime requirements and handshake verification.
 
 ## Supported scope
 
-The tool handles S3 manifest-backed dashboards and their bundled dependencies
+The tool handles S3 manifest and Athena dashboards, including mixed-source dashboards, and their bundled dependencies
 through the native Asset Bundle APIs. The planner rejects other data source
 types. Verification checks published bindings, configured roles, and explicit
 grants. S3 object contents, SPICE freshness, dashboard visuals, group membership,

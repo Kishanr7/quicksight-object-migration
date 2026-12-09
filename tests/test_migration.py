@@ -76,7 +76,7 @@ def fixture_assets(account=SOURCE):
     }
 
 
-def add_readback(stub, *, bucket=PROD, prefix="", dataset_account=TARGET):
+def add_readback(stub, *, bucket=PROD, prefix="", dataset_account=TARGET, athena_group=None):
     account = {"AwsAccountId": TARGET}
     stub.add_response("describe_dashboard", {"Dashboard": {
         "Arn": arn("dashboard", prefix + "operations", TARGET),
@@ -101,11 +101,13 @@ def add_readback(stub, *, bucket=PROD, prefix="", dataset_account=TARGET):
             "InputColumns": [{"Name": "id", "Type": "STRING"}],
         }}},
     }}, {**account, "DataSetId": prefix + "base"})
+    parameters = ({"AthenaParameters": {"WorkGroup": athena_group}} if athena_group else
+                  {"S3Parameters": {"ManifestFileLocation": {"Bucket": bucket, "Key": KEY}}})
     stub.add_response("describe_data_source", {"DataSource": {
         "Arn": arn("datasource", prefix + "sales", TARGET),
-        "Type": "S3",
+        "Type": "ATHENA" if athena_group else "S3",
         "Status": "CREATION_SUCCESSFUL",
-        "DataSourceParameters": {"S3Parameters": {"ManifestFileLocation": {"Bucket": bucket, "Key": KEY}}},
+        "DataSourceParameters": parameters,
     }}, {**account, "DataSourceId": prefix + "sales"})
 
 
@@ -393,10 +395,54 @@ class MigrationTests(unittest.TestCase):
                     expected = "exactly match"
                 else:
                     assets["datasource/sales"]["type"] = "ATHENA"
-                    expected = "supports S3"
+                    expected = "must match bundle data source type ATHENA"
                 self.write_bundle(assets)
                 with self.assertRaisesRegex(MigrationError, expected):
                     self.plan()
+
+    def test_athena_only_plan_without_role(self):
+        assets = fixture_assets()
+        assets["datasource/sales"]["type"] = "ATHENA"
+        assets["dataset/base"]["physicalTableMap"] = {
+            "orders": {"relationalTable": {"dataSourceArn": arn("datasource", "sales"), "name": "orders"}}
+        }
+        self.write_bundle(assets)
+        self.config["bindings"]["sales"] = {"type": "athena", "work_group": "primary"}
+        self.write_config()
+        plan = self.plan()
+        self.assertEqual(plan["override_parameters"]["DataSources"][0]["DataSourceParameters"],
+                         {"AthenaParameters": {"WorkGroup": "primary"}})
+        self.assertEqual(plan["expected_bindings"]["operations"][0]["work_group"], "primary")
+
+        client = aws_client("quicksight")
+        target = Environment.parse(plan["target"], "target")
+        with Stubber(client) as stub:
+            add_readback(stub, athena_group="primary")
+            self.assertEqual(verify_bindings(client, target, plan["expected_bindings"]), 1)
+            stub.assert_no_pending_responses()
+
+    def test_invalid_athena_bindings_and_unsupported_connectors(self):
+        for binding, error in [
+            ({"type": "athena"}, "missing fields"),
+            ({"type": "athena", "work_group": "x" * 129}, "work_group"),
+            ({"type": "athena", "work_group": "bad group"}, "work_group"),
+            ({"type": "athena", "work_group": "qa", "manifest": "s3://qa/data"}, "unknown fields"),
+            ({"type": "athena", "work_group": "qa", "role_arn": f"arn:aws:iam::{SOURCE}:role/bad"}, "target account"),
+            *[({"type": kind}, "not supported yet") for kind in ("redshift", "rds", "snowflake")],
+        ]:
+            with self.subTest(binding=binding):
+                self.config["bindings"]["sales"] = binding
+                self.write_config()
+                with self.assertRaisesRegex(MigrationError, error):
+                    self.plan()
+        self.config["bindings"]["sales"] = {"type": "s3", "manifest": f"s3://{PROD}/{KEY}"}
+        self.write_config()
+        self.assertIn("S3Parameters", self.plan()["override_parameters"]["DataSources"][0]["DataSourceParameters"])
+        assets = fixture_assets()
+        assets["datasource/sales"]["type"] = "REDSHIFT"
+        self.write_bundle(assets)
+        with self.assertRaisesRegex(MigrationError, "REDSHIFT.*not supported yet"):
+            self.plan()
 
     def test_wrong_target_account_is_rejected(self):
         client = aws_client("sts")

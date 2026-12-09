@@ -110,7 +110,7 @@ def manifest_location(source, params):
     return f"s3://{bucket}/{key}"
 
 
-def check_bundle(assets, overrides, allowlist):
+def check_bundle(assets, overrides, allowlist, work_groups=()):
     checked = 0
     findings = []
     resource_arns = {}
@@ -152,6 +152,11 @@ def check_bundle(assets, overrides, allowlist):
                 checked += 1
                 if actual not in allowlist:
                     findings.append(f"{source_path}: unexpected manifest {actual}")
+            elif source.get("type") == "ATHENA":
+                group = overrides.get(source_id, {}).get("AthenaParameters", {}).get("WorkGroup")
+                if group not in work_groups:
+                    findings.append(f"{source_path}: unexpected Athena work group {group}")
+                checked += 1
             elif not source.get("type"):
                 findings.append(f"{source_path}: missing data source type")
         for parent_id in resource_ids(dataset, "dataSetArn", "dataset"):
@@ -161,5 +166,5 @@ def check_bundle(assets, overrides, allowlist):
         for dataset_id in resource_ids(dashboard, "dataSetArn", "dataset"):
             check_dataset(dataset_id, f"dashboard {dashboard_id}", set())
     if not checked and not findings:
-        findings.append("no dashboard S3 manifest bindings found")
+        findings.append("no dashboard data source bindings found")
     return checked, findings

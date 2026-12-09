@@ -95,6 +95,25 @@ def manifest_parts(location):
     return bucket, key
 
 
+SOURCE_PARAMETERS = {"S3": "S3Parameters", "ATHENA": "AthenaParameters"}
+
+
+def planned_source_type(parameters):
+    for kind, key in SOURCE_PARAMETERS.items():
+        if set(parameters) == {key}:
+            return kind
+    raise MigrationError(f"data source parameters {sorted(parameters)} are not supported yet")
+
+
+def source_destination(kind, params):
+    if kind == "ATHENA":
+        return params.get("WorkGroup")
+    location = params.get("ManifestFileLocation") or {}
+    if location.get("Bucket") and location.get("Key"):
+        return f"s3://{location['Bucket']}/{location['Key']}"
+    return None
+
+
 def approval_mode(settings):
     mode = settings.get("approval", "signed")
     if mode not in ("signed", "none"):
@@ -126,11 +145,22 @@ def config_from(path):
         raise MigrationError("dashboard_ids contains duplicates")
     bindings = config["bindings"]
     if not isinstance(bindings, dict) or not bindings:
-        raise MigrationError("bindings must map source data source IDs to S3 manifests")
+        raise MigrationError("bindings must map source data source IDs to target connection settings")
     for source_id, binding in bindings.items():
         identifier(source_id, "data source ID")
-        fields = object_fields(binding, f"binding {source_id}", ("manifest",), ("role_arn", "secret_arn"))
-        manifest_parts(fields["manifest"])
+        label = f"binding {source_id}"
+        if not isinstance(binding, dict):
+            raise MigrationError(f"{label} must be a JSON object")
+        kind = binding.get("type", "s3")
+        if kind == "s3":
+            fields = object_fields(binding, label, ("manifest",), ("type", "role_arn", "secret_arn"))
+            manifest_parts(fields["manifest"])
+        elif kind == "athena":
+            fields = object_fields(binding, label, ("work_group",), ("type", "role_arn"))
+            if not re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", text(fields["work_group"], "work_group")):
+                raise MigrationError(f"{label}: invalid Athena work_group name")
+        else:
+            raise MigrationError(f"{label}: type {kind!r} is not supported yet")
         for field, service in (("role_arn", "iam"), ("secret_arn", "secretsmanager")):
             if field in fields:
                 role = text(fields[field], field).split(":", 5)
@@ -347,13 +377,19 @@ def build_plan(bundle, config):
     overrides = {}
     api_entries = []
     for source_id, binding in sorted(config["bindings"].items()):
-        if assets["datasource"][source_id].get("type") != "S3":
-            raise MigrationError(f"data source {source_id}: this tool supports S3 manifest sources only")
-        bucket, key = manifest_parts(binding["manifest"])
-        s3_params = {"ManifestFileLocation": {"Bucket": bucket, "Key": key}}
+        kind = assets["datasource"][source_id].get("type")
+        if kind not in SOURCE_PARAMETERS:
+            raise MigrationError(f"data source {source_id}: type {kind!r} is not supported yet")
+        if binding.get("type", "s3") != kind.lower():
+            raise MigrationError(f"binding {source_id} must match bundle data source type {kind}")
+        if kind == "ATHENA":
+            connection = {"WorkGroup": binding["work_group"]}
+        else:
+            bucket, key = manifest_parts(binding["manifest"])
+            connection = {"ManifestFileLocation": {"Bucket": bucket, "Key": key}}
         if "role_arn" in binding:
-            s3_params["RoleArn"] = binding["role_arn"]
-        params = {"S3Parameters": s3_params}
+            connection["RoleArn"] = binding["role_arn"]
+        params = {SOURCE_PARAMETERS[kind]: connection}
         entry = {"DataSourceId": prefix + source_id, "DataSourceParameters": params}
         if "secret_arn" in binding:
             entry["Credentials"] = {"SecretArn": binding["secret_arn"]}
@@ -362,7 +398,8 @@ def build_plan(bundle, config):
     if len(api_entries) > 50:
         raise MigrationError("AWS allows up to 50 data source overrides per import")
     _, findings = check_bundle(
-        assets, overrides, {binding["manifest"] for binding in config["bindings"].values()}
+        assets, overrides, {b["manifest"] for b in config["bindings"].values() if "manifest" in b},
+        {b["work_group"] for b in config["bindings"].values() if "work_group" in b},
     )
     if findings:
         raise MigrationError("preflight failed: " + "; ".join(findings))
@@ -383,13 +420,18 @@ def build_plan(bundle, config):
             [resource_id(arn, "dataset", source) for arn in references(dashboard, "dataSetArn")], links
         )
         if not paths:
-            raise MigrationError(f"dashboard {dashboard_id} has no S3 binding to verify")
+            raise MigrationError(f"dashboard {dashboard_id} has no data source binding to verify")
         seen_sources.update(path[-1] for path in paths)
-        expected[prefix + dashboard_id] = [
-            {"path": [prefix + asset_id for asset_id in path],
-             "manifest": config["bindings"][path[-1]]["manifest"]}
-            for path in paths
-        ]
+        bindings = []
+        for path in paths:
+            binding = config["bindings"][path[-1]]
+            expected_binding = {"path": [prefix + asset_id for asset_id in path]}
+            if binding.get("type") == "athena":
+                expected_binding.update(type="athena", work_group=binding["work_group"])
+            else:
+                expected_binding["manifest"] = binding["manifest"]
+            bindings.append(expected_binding)
+        expected[prefix + dashboard_id] = bindings
     if seen_sources != set(config["bindings"]):
         raise MigrationError("bundle contains data sources outside the selected dashboard paths")
     schedule_parents = {}
