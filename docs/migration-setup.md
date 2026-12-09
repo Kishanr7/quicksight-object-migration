@@ -1,5 +1,26 @@
 # QuickSight migration setup
 
+## Check permissions first
+
+Run `qs-migrate doctor` before the first export or deployment. The source runner can check its configured source profile with:
+
+```sh
+qs-migrate doctor --config migration.json --step export
+```
+
+On the target runner, use the reviewed plan and protected signing key ARN. Repeat `--step` to select operations; omit it for all applicable steps. Use the intended signing identity as the target profile when diagnosing `--step sign`.
+
+```sh
+qs-migrate doctor --config migration.json --plan promotion.json --step apply --step verify --key-arn "$KEY_ARN"
+qs-migrate doctor --config migration.json --step backup --step refresh --json
+```
+
+Every check identifies its step, IAM action and resource. STS confirms the account and principal. Doctor simulates permissions against the identity's own IAM role or user. For assumed roles, `iam:GetRole` lets it resolve paths, including IAM Identity Center roles. If simulation is unavailable, the report lists the actions as UNKNOWN. Doctor makes read-only service probes for QuickSight account settings, one page of data sources, namespaces and named users/groups in the identity region, staging bucket access and KMS key metadata/public key access. A denied diagnostic read identifies that probe; consult the action name to distinguish it from a migration permission.
+
+A plan supplies the asset inventory, target prefix, permission overrides, staging object and first refresh attempt. Without a plan, doctor uses configured IDs and wildcard dataset/job paths. Dependencies such as themes and schedules can only be enumerated from a plan. Import checks include potential create, update and rollback actions for the planned assets, including dashboard publication and dataset refresh settings. Backup and restore checks cover potential replacements; actual replacements and SPICE import modes are determined at runtime. Staging includes conditional upload/read permissions and DeleteObject for cleanup. Apply leaves cleanup to your retention policy. Supply `--key-arn` for signed workflows; a plan does not select its own trusted key.
+
+Exit codes are **0** when all checks are OK, **1** for any DENIED, and **2** for UNKNOWN results with no denial. JSON contains `checks`, `summary`, `notice` and `exit_code`. OK means likely allowed. Doctor cannot establish effective access under SCPs, asset or KMS resource policies, or session policies. It never starts a job, changes a resource or retrieves secret values. [IAM simulator scope and limitations](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_testing-policies.html)
+
 ## Accounts, identities, and data
 
 Enable QuickSight in every account and region used by the migration. Register

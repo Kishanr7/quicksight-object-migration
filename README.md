@@ -17,6 +17,8 @@ Use `plan --offline` to skip this attempt.
 python -m pip install quicksight-object-migration
 ```
 
+Check runner permissions before the first migration with `qs-migrate doctor --config migration.json`. [Source and target examples](docs/migration-setup.md#check-permissions-first)
+
 ## Promote a dashboard
 
 Copy [examples/migration.json](https://github.com/Kishanr7/quicksight-object-migration/blob/main/examples/migration.json) to `migration.json`.

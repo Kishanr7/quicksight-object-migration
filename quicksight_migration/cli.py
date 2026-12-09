@@ -10,10 +10,11 @@ from zipfile import BadZipFile
 from botocore.exceptions import BotoCoreError, ClientError
 
 from .backup import restore_plan
+from .doctor import STEPS, diagnose, print_report
 from .preview import preview_target
 from .approval import read_approval
 from .aws import apply_plan, export_bundle, private_opener, sign_plan, verify_plan
-from .model import build_plan, config_from, identifier, load_plan, query_label
+from .model import read_json, build_plan, config_from, identifier, load_plan, query_label
 
 
 def positive_seconds(value):
@@ -37,6 +38,12 @@ def parser():
     root = argparse.ArgumentParser(prog="qs-migrate", description=__doc__)
     root.add_argument("--version", action="version", version=f"%(prog)s {package_version()}")
     commands = root.add_subparsers(dest="command", required=True)
+    doctor = commands.add_parser("doctor", help="check migration permissions without writing to AWS")
+    doctor.add_argument("--config", type=Path, required=True)
+    doctor.add_argument("--plan", type=Path)
+    doctor.add_argument("--step", choices=STEPS, action="append")
+    doctor.add_argument("--key-arn", help="KMS signing key ARN for read-only diagnostics")
+    doctor.add_argument("--json", action="store_true", help="print a machine-readable report")
     export = commands.add_parser("export", help="export dashboards with dependencies")
     export.add_argument("--config", required=True, type=Path)
     export.add_argument("--output", required=True, type=Path)
@@ -93,6 +100,12 @@ def print_verified(plan, checked):
 def main(argv=None):
     args = parser().parse_args(argv)
     try:
+        if args.command == "doctor":
+            plan = load_plan(args.plan) if args.plan else None
+            config = read_json(args.config) if plan and "restore" in plan else config_from(args.config)
+            report = diagnose(config, plan, args.step, args.key_arn)
+            print_report(report, args.json)
+            return report["exit_code"]
         if args.command == "export":
             job_id = identifier(args.resume_job, "export job ID") if args.resume_job else None
             export_bundle(config_from(args.config), args.output, args.timeout, args.poll_interval, job_id)
