@@ -13,7 +13,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from . import jobs
 from .backup import backup_target, validate_restore, verify_restore
 from .jobs import (
-    JobFailed,
+    JobFailed, import_job_id,
     connect as connect, export_assets as export_assets,
     https_client as https_client, live_permissions as live_permissions,
     open_bundle_url as open_bundle_url,
@@ -183,13 +183,7 @@ def check_grant_option(plan, allow_extra_grants):
 
 def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=None, unsigned_plan_id=None,
                backup=None, allow_extra_grants=False, plan_path="<plan>", import_attempt=1):
-    if type(import_attempt) is not int or import_attempt < 1:
-        raise MigrationError("--import-attempt must be a positive integer")
-    job_id = "qsm-" + plan["plan_id"]
-    if import_attempt > 1:
-        job_id += f"-{import_attempt}"
-    if len(job_id) > 512:
-        raise MigrationError("--import-attempt is too large for a QuickSight job ID")
+    job_id = import_job_id(plan["plan_id"], import_attempt)
     check_grant_option(plan, allow_extra_grants)
     policy = os.environ.get("QS_MIGRATE_REQUIRE_BACKUP", "0")
     if policy not in {"0", "1"}:

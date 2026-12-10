@@ -41,6 +41,8 @@ def parser():
     doctor = commands.add_parser("doctor", help="check migration permissions without writing to AWS")
     doctor.add_argument("--config", type=Path, required=True)
     doctor.add_argument("--plan", type=Path)
+    doctor.add_argument("--import-attempt", type=positive_integer, default=1,
+                        help="import job attempt for apply and restore checks (default: 1)")
     doctor.add_argument("--step", choices=STEPS, action="append")
     doctor.add_argument("--key-arn", help="KMS signing key ARN for read-only diagnostics")
     doctor.add_argument("--json", action="store_true", help="print a machine-readable report")
@@ -104,7 +106,7 @@ def main(argv=None):
         if args.command == "doctor":
             plan = load_plan(args.plan) if args.plan else None
             config = read_json(args.config) if plan and "restore" in plan else config_from(args.config)
-            report = diagnose(config, plan, args.step, args.key_arn)
+            report = diagnose(config, plan, args.step, args.key_arn, import_attempt=args.import_attempt)
             print_report(report, args.json)
             return report["exit_code"]
         if args.command == "export":

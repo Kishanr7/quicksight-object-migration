@@ -946,6 +946,17 @@ class WireTests(unittest.TestCase):
                                         "--step", "apply", "--json").stdout)
         self.assertEqual(exact["summary"], {"apply": "OK"})
         self.assertEqual(set(name for name, _ in self.server.operations), {"identity", "simulate", "doctor-probe"})
+        retry = json.loads(self.run_cli("doctor", "--config", self.config, "--plan", self.plan,
+                                        "--step", "apply", "--import-attempt", 2, "--json").stdout)
+        base_job, = {row["resource"] for row in exact["checks"] if "ImportJob" in row["action"]}
+        self.assertEqual({row["resource"] for row in retry["checks"] if "ImportJob" in row["action"]},
+                         {base_job + "-2"})
+        before = list(self.server.operations)
+        self.run_cli("doctor", "--config", self.config, "--import-attempt", 2,
+                     fail="--import-attempt requires --plan")
+        self.run_cli("doctor", "--config", self.config, "--import-attempt", 0,
+                     fail="expected a positive integer", code=2)
+        self.assertEqual(self.server.operations, before)
         for decision, code, status in (("implicitDeny", 1, "DENIED"), ("explicitDeny", 1, "DENIED"),
                                        (None, 2, "UNKNOWN")):
             self.server.simulation_decision = decision

@@ -198,7 +198,7 @@ field in newer plans. Regenerate the plan after aligning versions and review it 
 - Keep reviewed plans, approvals, and bundles private in your CI artifact store. They
   contain environment resource names and may identify target principals.
 
-After a terminal import failure, address the reported cause and run apply with `--import-attempt 2` or increment the last attempt number. Rerun with the same number to resume that job. Attempt 1 is the default and keeps the original job ID. A new attempt uses the same reviewed plan and any matching backup. The 13-day plan window and signed approval expiry still apply. If IAM restricts job IDs, allow the suffixed job ID for the new attempt.
+After a terminal import failure, address the reported cause and run apply with `--import-attempt 2` or increment the last attempt number. Rerun with the same number to resume that job. Attempt 1 is the default and keeps the original job ID. A new attempt uses the same reviewed plan and any matching backup. The 13-day plan window and signed approval expiry still apply. If IAM restricts job IDs, pass the same `--import-attempt` to `doctor` with the reviewed plan to check the suffixed job ID.
 
 ### Transport and storage
 

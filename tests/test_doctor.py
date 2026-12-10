@@ -38,6 +38,18 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(observed - actions, set())
         self.assertEqual(actions, doctor.QS_ACTIONS)
 
+    def test_import_retry_checks_exact_job_arn_and_staging_needs_no_delete(self):
+        plan = {"plan_id": "reviewed", "planned_assets": ["dashboard/board.json"], "override_parameters": {},
+                "staging_bucket": "stage", "bundle_sha256": "digest"}
+        for step, payload in (("apply", plan), ("restore", {**plan, "restore": {"permissions": {}}})):
+            with self.subTest(step=step):
+                pairs, _, _ = doctor.requirements(step, CONFIG, payload, ENV, "aws", TRUSTED_KEY, import_attempt=2)
+                self.assertEqual({(a, r) for a, r in pairs if "ImportJob" in a}, {
+                    ("quicksight:" + action, arn("asset-bundle-import-job", "qsm-reviewed-2", TARGET))
+                    for action in ("StartAssetBundleImportJob", "DescribeAssetBundleImportJob")
+                })
+                self.assertEqual({a for a, _ in pairs if a.startswith("s3:")}, {"s3:GetObject", "s3:PutObject"})
+
     def test_analysis_permissions_by_step(self):
         config = {**CONFIG, "prefix": "prod-", "analysis_ids": ["authors"], "override_permissions": {
             "Analyses": [{"AnalysisIds": ["*"], "Permissions": {"Actions": ["quicksight:DescribeAnalysis"],
