@@ -9,6 +9,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 
 from .approval import ALGORITHM, key_region
 from .aws import check_unsigned_runner, https_client
+from .jobs import import_job_id
 from .model import Environment, MigrationError, PERMISSION_ASSETS, approval_mode, check_permission_rule_count, permission_grants, permission_rules
 
 STEPS = ("export", "plan", "sign", "apply", "verify", "refresh", "backup", "restore")
@@ -97,7 +98,7 @@ def uses_signature(settings, env, key):
     return False
 
 
-def requirements(step, config, plan, env, partition, key):
+def requirements(step, config, plan, env, partition, key, *, import_attempt=1):
     """Return action/resource pairs, principal lookups and unresolved inventory entries."""
     source = step == "export"
     assets, unknown = inventory(config, plan, source)
@@ -118,7 +119,9 @@ def requirements(step, config, plan, env, partition, key):
 
     if source or step == "backup" or deploy:
         job = "import" if deploy else "export"
-        identifier = "qsm-" + (plan["plan_id"] if plan and not future_restore else "*") if deploy else "qsm-export-*"
+        identifier = "qsm-*" if deploy else "qsm-export-*"
+        if deploy and plan and not future_restore:
+            identifier = import_job_id(plan["plan_id"], import_attempt)
         for action in JOB_ACTIONS[job]:
             qs(action, base + f"asset-bundle-{job}-job/{identifier}")
 
@@ -240,7 +243,7 @@ def requirements(step, config, plan, env, partition, key):
             pairs.add(("iam:PassRole", None))
         if settings.get("staging_bucket"):
             obj = f"arn:{partition}:s3:::{settings['staging_bucket']}/qs-migrate/{plan['bundle_sha256'] if plan and not future_restore else '*'}.qs"
-            pairs.update((action, obj) for action in ("s3:PutObject", "s3:GetObject", "s3:DeleteObject"))
+            pairs.update((action, obj) for action in ("s3:PutObject", "s3:GetObject"))
 
     if step == "sign" or (deploy and uses_signature(settings, env, key)):
         pairs.add(("kms:Sign" if step == "sign" else "kms:Verify", key))
@@ -404,7 +407,11 @@ def check_encryption(pairs, bucket, env, partition, probe, record):
             encryption_key(kms_id, bucket_arn, ("kms:GenerateDataKey", "kms:Decrypt"), env.region)
 
 
-def diagnose(config, plan=None, steps=None, key=None):
+def diagnose(config, plan=None, steps=None, key=None, *, import_attempt=1):
+    if import_attempt != 1:
+        if not plan:
+            raise MigrationError("doctor --import-attempt requires --plan to identify the retry job")
+        import_job_id(plan["plan_id"], import_attempt)
     if key:
         key_region(key)
     environments = {name: Environment.parse(config[name], name) for name in ("source", "target")}
@@ -456,7 +463,8 @@ def diagnose(config, plan=None, steps=None, key=None):
             record(action, resource, status, "diagnostic read: " + detail)
             return status, response
 
-        pairs, principals, unknown = requirements(step, config, plan, env, runner.partition, key)
+        pairs, principals, unknown = requirements(step, config, plan, env, runner.partition, key,
+                                                 import_attempt=import_attempt)
         if step in ("apply", "restore") and backup_policy == "1":
             backup_pairs, _, _ = requirements("backup", config, plan, env, runner.partition, key)
             pairs.update(backup_pairs)
@@ -519,8 +527,6 @@ def diagnose(config, plan=None, steps=None, key=None):
                 continue
             status, detail = runner.decisions.get((action.lower(), resource), (
                 "UNKNOWN", runner.simulation_error or ("unsupported principal for simulation" if not policy else "no simulation result")))
-            if action == "s3:DeleteObject":
-                detail += " (staging cleanup only)"
             record(action, resource, status, detail)
     for step in dict.fromkeys(steps):
         statuses = {row["status"] for row in checks if row["step"] == step}

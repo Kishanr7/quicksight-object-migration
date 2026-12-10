@@ -62,6 +62,17 @@ def job_errors(response, limit=5):
     return details
 
 
+def import_job_id(plan_id, import_attempt):
+    if type(import_attempt) is not int or import_attempt < 1:
+        raise MigrationError("--import-attempt must be a positive integer")
+    job_id = "qsm-" + plan_id
+    if import_attempt > 1:
+        job_id += f"-{import_attempt}"
+    if len(job_id) > 512:
+        raise MigrationError("--import-attempt is too large for a QuickSight job ID")
+    return job_id
+
+
 class JobFailed(MigrationError):
     def __init__(self, job_id, status, detail):
         super().__init__(f"job {job_id} ended with {status}{detail}")
