@@ -3,7 +3,7 @@
 from botocore.exceptions import ClientError
 
 from .sql import connection_comparisons, require_sql_readback
-from .aws import connect, quicksight_reader
+from .jobs import connect, quicksight_reader
 from .model import Environment, MigrationError, SOURCE_PARAMETERS, sql_queries, identifier, planned_source_type, query_comparisons, source_destination
 
 

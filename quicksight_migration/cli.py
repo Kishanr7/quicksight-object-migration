@@ -17,13 +17,13 @@ from .aws import apply_plan, export_bundle, private_opener, sign_plan, verify_pl
 from .model import read_json, build_plan, config_from, identifier, load_plan, query_label
 
 
-def positive_seconds(value):
+def positive_integer(value):
     try:
         seconds = int(value)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError("expected a positive number of seconds") from exc
+        raise argparse.ArgumentTypeError("expected a positive integer") from exc
     if seconds < 1:
-        raise argparse.ArgumentTypeError("expected a positive number of seconds")
+        raise argparse.ArgumentTypeError("expected a positive integer")
     return seconds
 
 
@@ -63,11 +63,12 @@ def parser():
     sign.add_argument("--bundle", required=True, type=Path)
     sign.add_argument("--key-arn", required=True, help="full KMS signing key ARN")
     sign.add_argument("--signer-profile", required=True, help="AWS profile for the approval role")
-    sign.add_argument("--valid-for", type=positive_seconds, default=3600, help="approval lifetime in seconds")
+    sign.add_argument("--valid-for", type=positive_integer, default=3600, help="approval lifetime in seconds")
     sign.add_argument("--output", required=True, type=Path)
     apply = commands.add_parser("apply", help="run the planned import and verify the result")
     apply.add_argument("--bundle", required=True, type=Path)
     apply.add_argument("--plan", required=True, type=Path)
+    apply.add_argument("--import-attempt", type=positive_integer, default=1, help="import job attempt (default: 1)")
     apply.add_argument("--backup", type=Path, metavar="DIR")
     apply.add_argument("--approval", type=Path, help="detached signed approval")
     apply.add_argument("--trusted-key-arn", help="full KMS key ARN from protected deployment settings")
@@ -79,8 +80,8 @@ def parser():
     verify.add_argument("--refresh", action="store_true", help="start or resume a full refresh of verified SPICE datasets")
     verify.add_argument("--refresh-attempt", type=int, help="positive ingestion attempt number with --refresh (default: 1)")
     for command in (export, apply, verify):
-        command.add_argument("--timeout", type=positive_seconds, default=900)
-        command.add_argument("--poll-interval", type=positive_seconds, default=5)
+        command.add_argument("--timeout", type=positive_integer, default=900)
+        command.add_argument("--poll-interval", type=positive_integer, default=5)
     return root
 
 
@@ -218,7 +219,7 @@ def main(argv=None):
                     args.bundle, plan, args.timeout, args.poll_interval,
                     approval=read_approval(args.approval) if args.approval is not None else None,
                     trusted_key=args.trusted_key_arn, unsigned_plan_id=args.unsigned_plan_id, backup=args.backup,
-                    allow_extra_grants=args.allow_extra_grants, plan_path=args.plan,
+                    allow_extra_grants=args.allow_extra_grants, plan_path=args.plan, import_attempt=args.import_attempt,
                 )
                 print_verified(plan, checked)
             else:

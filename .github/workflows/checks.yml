@@ -17,6 +17,7 @@ jobs:
           - {os: ubuntu-latest, python: "3.10"}
           - {os: ubuntu-latest, python: "3.11"}
           - {os: ubuntu-latest, python: "3.12"}
+          - {os: windows-latest, python: "3.10"}
           - {os: windows-latest, python: "3.13"}
           - {os: ubuntu-latest, python: "3.14"}
     runs-on: ${{ matrix.os }}
@@ -31,9 +32,39 @@ jobs:
       - run: python -m unittest discover -s tests -v
       - run: qs-migrate --help
 
-  test:
-    if: always()
-    needs: run-tests
+  lint:
     runs-on: ubuntu-latest
     steps:
-      - run: test "${{ needs.run-tests.result }}" = success
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install pyflakes
+      - run: python -m pyflakes quicksight_migration tests
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m pip install build twine
+      - run: python -m build
+      - run: twine check --strict dist/*
+      - name: Smoke-test the installed wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/qs-wheel"
+          "$RUNNER_TEMP/qs-wheel/bin/python" -m pip install dist/*.whl
+          "$RUNNER_TEMP/qs-wheel/bin/qs-migrate" --version
+
+  test:
+    if: always()
+    needs: [run-tests, lint, package]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.run-tests.result }} ${{ needs.lint.result }} ${{ needs.package.result }}" = "success success success"

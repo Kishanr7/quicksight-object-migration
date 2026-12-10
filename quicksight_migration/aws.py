@@ -4,20 +4,21 @@ import base64
 import hashlib
 import os
 import re
-import ssl
 import sys
-import tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
-from pathlib import Path
 
 import boto3
-from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from . import jobs
+from .backup import backup_target, validate_restore, verify_restore
+from .jobs import (
+    JobFailed,
+    connect as connect, export_assets as export_assets,
+    https_client as https_client, live_permissions as live_permissions,
+    open_bundle_url as open_bundle_url,
+    quicksight as quicksight, quicksight_reader as quicksight_reader, wait_for_job as wait_for_job,
+)
 from .sql import connection_comparisons, require_sql_readback
 from .refresh import refresh_datasets
 from .preflight import load_bundle, promotion_roots, references
@@ -33,113 +34,15 @@ from .model import (
 )
 
 
-ACTIVE = {"QUEUED_FOR_IMMEDIATE_EXECUTION", "IN_PROGRESS", "FAILED_ROLLBACK_IN_PROGRESS"}
+# Preserve the original module's exports for callers.
+ACTIVE = jobs.ACTIVE
+HTTPSOnlyRedirect = jobs.HTTPSOnlyRedirect
+download_bundle = jobs.download_bundle
+job_errors = jobs.job_errors
+private_opener = jobs.private_opener
+uuid = jobs.uuid
+
 MAX_PLAN_AGE = 13 * 24 * 60 * 60
-
-
-def connect(environment):
-    session = boto3.Session(profile_name=environment.profile, region_name=environment.region)
-    sts = https_client(session, "sts")
-    if sts.get_caller_identity()["Account"] != environment.account_id:
-        raise MigrationError(f"AWS credentials do not belong to account {environment.account_id}")
-    return session
-
-
-def https_client(session, service, **kwargs):
-    client = session.client(service, **kwargs)
-    if urllib.parse.urlsplit(client.meta.endpoint_url).scheme != "https":
-        raise MigrationError(f"{service} must use an HTTPS endpoint")
-    return client
-
-
-def quicksight(session):
-    # Reconcile writes with Describe rather than blindly retrying Start.
-    return https_client(session, "quicksight", config=Config(retries={"total_max_attempts": 1}))
-
-
-def quicksight_reader(session):
-    # Describe calls are read-only, so retry throttling and transient faults.
-    return https_client(session, "quicksight", config=Config(retries={"mode": "standard", "total_max_attempts": 8}))
-
-
-def job_errors(response, limit=5):
-    """Summarise a failed job's errors, including the text AWS returned."""
-    entries = [entry for entry in response.get("Errors") or [] if isinstance(entry, dict)]
-    details = []
-    for entry in entries[:limit]:
-        detail = str(entry.get("Type") or "unspecified")
-        if entry.get("Arn"):
-            detail += f" on {entry['Arn']}"
-        if entry.get("Message"):
-            detail += f": {str(entry['Message'])[:300]}"
-        details.append(detail)
-    if len(entries) > limit:
-        details.append(f"{len(entries) - limit} more")
-    return details
-
-
-def wait_for_job(describe, job_id, timeout, interval):
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            response = describe()
-        except ClientError as exc:
-            if exc.response["Error"]["Code"] not in {
-                "ResourceNotFoundException", "ThrottlingException", "TooManyRequestsException",
-                "InternalFailureException",
-            }:
-                raise
-        else:
-            status = response.get("JobStatus")
-            if status == "SUCCESSFUL":
-                return response
-            if status not in ACTIVE:
-                details = job_errors(response)
-                detail = f" ({'; '.join(details)})" if details else ""
-                raise MigrationError(f"job {job_id} ended with {status}{detail}")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise MigrationError(f"timed out waiting for job {job_id}")
-        time.sleep(min(interval, remaining))
-
-
-class HTTPSOnlyRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urllib.parse.urlsplit(newurl).scheme != "https":
-            raise MigrationError("bundle download refused a redirect to a non-HTTPS endpoint")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def open_bundle_url(url):
-    context = ssl.create_default_context()
-    context.minimum_version = ssl.TLSVersion.TLSv1_2
-    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), HTTPSOnlyRedirect())
-    return opener.open(url, timeout=60)
-
-
-def private_opener(path, flags):
-    return os.open(path, flags, 0o600)
-
-
-def download_bundle(url, output, *, backup=False):
-    if not isinstance(url, str) or urllib.parse.urlsplit(url).scheme != "https":
-        raise MigrationError("AWS did not return an HTTPS bundle download URL")
-    if output.exists():
-        raise MigrationError(f"output already exists: {output}")
-    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
-        candidate = Path(directory) / "export.qs"
-        try:
-            with open_bundle_url(url) as response, open(candidate, "xb", opener=private_opener) as stream:
-                total = 0
-                for chunk in iter(lambda: response.read(1024 * 1024), b""):
-                    total += len(chunk)
-                    if total > STAGED_LIMIT:
-                        raise MigrationError("export exceeds the 1 GiB import limit")
-                    stream.write(chunk)
-        except (urllib.error.URLError, TimeoutError) as exc:
-            raise MigrationError("bundle download failed; resume the export to refresh the URL") from exc
-        load_bundle(candidate, require_dashboard=not backup)
-        os.link(candidate, output)
 
 
 def export_bundle(config, output, timeout, interval, job_id=None):
@@ -157,33 +60,7 @@ def export_bundle(config, output, timeout, interval, job_id=None):
         f"arn:{partition}:quicksight:{source.region}:{source.account_id}:{kind}/{asset_id}"
         for kind in ("dashboard", "analysis") for asset_id in config.get(kind + "_ids", [])
     ]
-    export_assets(client, reader, source, arns, output, timeout, interval, job_id=job_id)
-
-
-def export_assets(client, reader, source, arns, output, timeout, interval, *, job_id=None, backup=False):
-    if job_id is None:
-        job_id = "qsm-export-" + uuid.uuid4().hex
-        print(f"Export job {job_id}", flush=True)
-        client.start_asset_bundle_export_job(
-            AwsAccountId=source.account_id,
-            AssetBundleExportJobId=job_id,
-            ResourceArns=arns,
-            IncludeAllDependencies=not backup,
-            IncludePermissions=backup,
-            ExportFormat="QUICKSIGHT_JSON",
-        )
-    result = wait_for_job(
-        lambda: reader.describe_asset_bundle_export_job(
-            AwsAccountId=source.account_id, AssetBundleExportJobId=job_id
-        ),
-        job_id, timeout, interval,
-    )
-    if (set(result.get("ResourceArns", ())) != set(arns)
-            or result.get("IncludeAllDependencies") != (not backup)
-            or result.get("IncludePermissions", False) != backup
-            or result.get("ExportFormat") != "QUICKSIGHT_JSON"):
-        raise MigrationError(f"export job {job_id} does not match the requested asset export")
-    download_bundle(result.get("DownloadUrl"), output, backup=backup)
+    export_assets(client, reader, source, arns, output, timeout, interval, job_id=job_id, opener=open_bundle_url)
 
 
 def import_source(bundle, plan, session, target):
@@ -228,7 +105,6 @@ def check_plan_bundle(bundle, plan, now):
     if bundle_digest(bundle) != plan["bundle_sha256"]:
         raise MigrationError("bundle changed after planning")
     if "restore" in plan:
-        from .backup import validate_restore
         validate_restore(bundle, plan)
         return
     prefix = plan["override_parameters"].get("ResourceIdOverrideConfiguration", {}).get(
@@ -306,7 +182,14 @@ def check_grant_option(plan, allow_extra_grants):
 
 
 def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=None, unsigned_plan_id=None,
-               backup=None, allow_extra_grants=False, plan_path="<plan>"):
+               backup=None, allow_extra_grants=False, plan_path="<plan>", import_attempt=1):
+    if type(import_attempt) is not int or import_attempt < 1:
+        raise MigrationError("--import-attempt must be a positive integer")
+    job_id = "qsm-" + plan["plan_id"]
+    if import_attempt > 1:
+        job_id += f"-{import_attempt}"
+    if len(job_id) > 512:
+        raise MigrationError("--import-attempt is too large for a QuickSight job ID")
     check_grant_option(plan, allow_extra_grants)
     policy = os.environ.get("QS_MIGRATE_REQUIRE_BACKUP", "0")
     if policy not in {"0", "1"}:
@@ -338,7 +221,6 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
     client = quicksight(session)
     reader = quicksight_reader(session)
     require_sql_readback(reader, plan)
-    job_id = "qsm-" + plan["plan_id"]
     request = {"AwsAccountId": target.account_id, "AssetBundleImportJobId": job_id}
     print(f"Import job {job_id} in {target.account_id}/{target.region}", flush=True)
     try:
@@ -347,7 +229,6 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
         if exc.response["Error"]["Code"] != "ResourceNotFoundException":
             raise
         if backup is not None:
-            from .backup import backup_target
             if claims is not None:
                 check_approval_window(claims)
             backup_target(backup, plan, target, client, reader, timeout, interval)
@@ -367,7 +248,24 @@ def apply_plan(bundle, plan, timeout, interval, *, approval=None, trusted_key=No
         except ClientError as start_error:
             if start_error.response["Error"]["Code"] not in {"ResourceExistsException", "ConflictException"}:
                 raise
-    wait_for_job(lambda: reader.describe_asset_bundle_import_job(**request), job_id, timeout, interval)
+            try:
+                reader.describe_asset_bundle_import_job(**request)
+            except ClientError as describe_error:
+                if describe_error.response["Error"]["Code"] != "ResourceNotFoundException":
+                    raise
+                error = start_error.response["Error"]
+                message = error.get("Message", "")
+                raise MigrationError(
+                    f"AWS refused to start import job {job_id}: {error['Code']}: {message}; "
+                    "nothing was imported. Retry later with the same plan."
+                ) from start_error
+    try:
+        wait_for_job(lambda: reader.describe_asset_bundle_import_job(**request), job_id, timeout, interval)
+    except JobFailed as exc:
+        if exc.status not in {"FAILED", "FAILED_ROLLBACK_COMPLETED", "FAILED_ROLLBACK_ERROR"}:
+            raise
+        raise MigrationError(f"{exc}\nto retry, rerun with --import-attempt {import_attempt + 1}; "
+                             "the plan and approval stay valid until they expire") from exc
     try:
         return verify_deployment(reader, target, plan, permissions, allow_extra_grants=allow_extra_grants)
     except (ValueError, ClientError, BotoCoreError, KeyError, TypeError, OSError) as exc:
@@ -468,23 +366,6 @@ def verify_bindings(client, target, expected, *, roles=None, secrets=None, athen
     return checked
 
 
-def live_permissions(client, target, kind, stem, operation, asset_id):
-    request = {"AwsAccountId": target.account_id, f"{stem}Id": asset_id}
-    grants = {"Permissions": set(), "LinkSharingConfiguration": set()}
-    while True:
-        response = getattr(client, operation)(**request)
-        arn_key = "Arn" if kind == "folder" else f"{stem}Arn"
-        if resource_id(response[arn_key], kind, target) != asset_id:
-            raise MigrationError(f"AWS returned unexpected permissions for {kind} {asset_id}")
-        for scope, actual in grants.items():
-            parent = response.get(scope, {}) if scope == "LinkSharingConfiguration" else response
-            actual.update((grant["Principal"], action)
-                          for grant in parent.get("Permissions", []) for action in grant["Actions"])
-        if not response.get("NextToken"):
-            return grants
-        request["NextToken"] = response["NextToken"]
-
-
 def verify_permissions(client, target, rules):
     failures = []
     for (group, asset_id), scopes in sorted(rules.items()):
@@ -519,7 +400,6 @@ def verify_plan(plan, *, refresh=False, timeout=900, interval=5, attempt=1, on_v
 
 def verify_deployment(client, target, plan, permissions, *, refresh_inputs=None, allow_extra_grants=False):
     if "restore" in plan:
-        from .backup import verify_restore
         return verify_restore(client, target, plan, refresh_inputs, allow_extra_grants=allow_extra_grants)
     roles = {}
     secrets = {}
