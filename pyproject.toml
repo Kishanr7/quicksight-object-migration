@@ -29,7 +29,7 @@ classifiers = [
     "Topic :: Software Development :: Build Tools",
 ]
 dependencies = [
-    "boto3>=1.40,<2",
+    "boto3>=1.44.19,<2",
 ]
 
 [project.urls]
