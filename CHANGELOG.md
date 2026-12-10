@@ -9,7 +9,7 @@
 - **SPICE refresh.** `verify --refresh` refreshes verified SPICE datasets in dependency order and reports ingestion IDs, row counts and failures. Reruns resume the same attempt. A new attempt number requests another ingestion.
 - **Backup and restore.** `apply --backup` exports existing target assets before replacement. `restore-plan` creates a plan from that snapshot for normal review, apply and verification. Forward-created assets stay in place.
 - **Redshift and RDS.** Promote provisioned or Serverless Redshift and supported RDS, Aurora, PostgreSQL and MySQL bindings, including mixed dashboards. SQL backups record the live secret and optional VPC connection ARNs, so public and private endpoints can be restored when exports omit these fields.
-- **Doctor.** Check runner identity and step-specific permissions using read-only probes and IAM simulation. Text and JSON reports identify denials and unresolved checks. Check a specific import retry with `doctor --import-attempt N`. Staging checks require upload and read access.
+- **Doctor.** Check runner identity and step-specific permissions using read-only probes and IAM simulation. Text and JSON reports identify denials and unresolved checks. Check a specific import retry with `doctor --import-attempt N`. Pass `doctor --bundle` with the reviewed plan to skip staging checks for an inline import. Staged imports require upload and read access.
 - **Analyses.** Promote analyses alone or alongside dashboards, including shared datasets, analysis grants and bundled themes. Backup and restore check analysis dependencies and direct grants.
 
 ### Compatibility

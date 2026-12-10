@@ -18,7 +18,7 @@ Version 0.5.0 requires `boto3>=1.44.19,<2` at runtime and `setuptools>=84.2.1` f
 python -m pip install quicksight-object-migration
 ```
 
-Check runner permissions before the first migration with `qs-migrate doctor --config migration.json`. [Source and target examples](docs/migration-setup.md#check-permissions-first)
+Check runner permissions before the first migration with `qs-migrate doctor --config migration.json`. When checking a reviewed plan, pass `--plan PLAN --bundle BUNDLE` so doctor can skip S3 staging checks for inline imports. [Source and target examples](docs/migration-setup.md#check-permissions-first)
 
 ## Promote a dashboard
 

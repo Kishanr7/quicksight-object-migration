@@ -921,6 +921,25 @@ class WireTests(unittest.TestCase):
         self.assertEqual(len(self.server.calls("import")), 1)
         self.assertFalse(self.server.calls("kms-verify"))
 
+    def test_doctor_skips_staging_for_a_verified_inline_bundle(self):
+        self.settings.update(approval="none", staging_bucket=STAGING_BUCKET)
+        self.prepare()
+        self.server.doctor_requests = []
+        self.bundle.write_bytes(self.server.bundle)
+        self.plan_bundle()
+        result = self.run_cli("doctor", "--config", self.config, "--plan", self.plan,
+                              "--bundle", self.bundle, "--step", "apply", "--json")
+        report = json.loads(result.stdout)
+        self.assertEqual(report["summary"], {"apply": "OK"})
+        self.assertFalse(any(row["action"].startswith("s3:") for row in report["checks"]))
+        self.assertFalse(any("staging" in path for _, path in self.server.doctor_requests))
+        self.bundle.write_bytes(b"changed")
+        before = list(self.server.operations)
+        self.run_cli("doctor", "--config", self.config, "--plan", self.plan, "--bundle", self.bundle,
+                     "--step", "apply", fail="bundle changed after planning")
+        self.run_cli("doctor", "--config", self.config, "--bundle", self.bundle, fail="--bundle requires --plan")
+        self.assertEqual(self.server.operations, before)
+
     def test_doctor_full_report_only_uses_read_operations(self):
         self.settings["approval"] = "none"
         self.prepare()

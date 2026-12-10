@@ -10,7 +10,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 from .approval import ALGORITHM, key_region
 from .aws import check_unsigned_runner, https_client
 from .jobs import import_job_id
-from .model import Environment, MigrationError, PERMISSION_ASSETS, approval_mode, check_permission_rule_count, permission_grants, permission_rules
+from .model import BODY_LIMIT, STAGED_LIMIT, bundle_digest, Environment, MigrationError, PERMISSION_ASSETS, approval_mode, check_permission_rule_count, permission_grants, permission_rules
 
 STEPS = ("export", "plan", "sign", "apply", "verify", "refresh", "backup", "restore")
 LIMITS = ("OK means likely allowed. This check cannot establish effective access under SCPs, "
@@ -98,7 +98,7 @@ def uses_signature(settings, env, key):
     return False
 
 
-def requirements(step, config, plan, env, partition, key, *, import_attempt=1):
+def requirements(step, config, plan, env, partition, key, *, import_attempt=1, inline_bundle=False):
     """Return action/resource pairs, principal lookups and unresolved inventory entries."""
     source = step == "export"
     assets, unknown = inventory(config, plan, source)
@@ -241,7 +241,7 @@ def requirements(step, config, plan, env, partition, key, *, import_attempt=1):
         if assets.get("vpcconnection"):
             # The plan inventories bundled VPC connections but does not record their execution roles.
             pairs.add(("iam:PassRole", None))
-        if settings.get("staging_bucket"):
+        if settings.get("staging_bucket") and (not inline_bundle or future_restore):
             obj = f"arn:{partition}:s3:::{settings['staging_bucket']}/qs-migrate/{plan['bundle_sha256'] if plan and not future_restore else '*'}.qs"
             pairs.update((action, obj) for action in ("s3:PutObject", "s3:GetObject"))
 
@@ -407,7 +407,19 @@ def check_encryption(pairs, bucket, env, partition, probe, record):
             encryption_key(kms_id, bucket_arn, ("kms:GenerateDataKey", "kms:Decrypt"), env.region)
 
 
-def diagnose(config, plan=None, steps=None, key=None, *, import_attempt=1):
+def diagnose(config, plan=None, steps=None, key=None, *, import_attempt=1, bundle=None):
+    inline_bundle = False
+    if bundle is not None:
+        if not plan:
+            raise MigrationError("doctor --bundle requires --plan")
+        size = bundle.stat().st_size
+        if not 0 < size <= STAGED_LIMIT:
+            raise MigrationError("bundle size falls outside the AWS import limits")
+        if bundle_digest(bundle) != plan["bundle_sha256"]:
+            raise MigrationError("bundle changed after planning")
+        inline_bundle = size <= BODY_LIMIT
+        if not inline_bundle and not plan.get("staging_bucket"):
+            raise MigrationError("bundles over 20 MiB require a target-account staging_bucket")
     if import_attempt != 1:
         if not plan:
             raise MigrationError("doctor --import-attempt requires --plan to identify the retry job")
@@ -464,7 +476,7 @@ def diagnose(config, plan=None, steps=None, key=None, *, import_attempt=1):
             return status, response
 
         pairs, principals, unknown = requirements(step, config, plan, env, runner.partition, key,
-                                                 import_attempt=import_attempt)
+                                                 import_attempt=import_attempt, inline_bundle=inline_bundle)
         if step in ("apply", "restore") and backup_policy == "1":
             backup_pairs, _, _ = requirements("backup", config, plan, env, runner.partition, key)
             pairs.update(backup_pairs)
@@ -498,7 +510,8 @@ def diagnose(config, plan=None, steps=None, key=None, *, import_attempt=1):
         if step == "refresh" and plan:
             check_refresh_modes(pairs, env, probe, record)
         if step in ("apply", "restore"):
-            check_encryption(pairs, settings.get("staging_bucket"), env, runner.partition, probe, record)
+            staging_bucket = settings["staging_bucket"] if any(a == "s3:PutObject" for a, _ in pairs) else None
+            check_encryption(pairs, staging_bucket, env, runner.partition, probe, record)
         if any(action in {"kms:Sign", "kms:Verify"} for action, _ in pairs):
             for action, method in (("kms:GetPublicKey", "get_public_key"), ("kms:DescribeKey", "describe_key")):
                 if key:

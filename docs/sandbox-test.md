@@ -91,7 +91,7 @@ unzip -p a.qs datasource/sales-sql.json | jq '{type,parameterShapes:(.dataSource
 
 ```bash
 qs-migrate plan --config a.json --bundle a.qs --output a.plan.json | tee evidence/a-plan.txt
-qs-migrate doctor --config a.json --plan a.plan.json --step apply --step verify --key-arn "$KEY_ARN"
+qs-migrate doctor --config a.json --plan a.plan.json --bundle a.qs --step apply --step verify --key-arn "$KEY_ARN"
 jq '{plan_id,planned_assets,refresh_schedule_datasets,athena_tables,sql_types}' a.plan.json
 ```
 
@@ -165,7 +165,7 @@ jq --arg p "$UNSIGNED" --arg g "$GROUP_B" \
 qs-migrate export --config b.json --output b.qs
 qs-migrate plan --config b.json --bundle b.qs --output b.plan.json | tee evidence/b-plan.txt
 qs-migrate diff --plan b.plan.json
-qs-migrate doctor --config b.json --plan b.plan.json --step apply --step backup
+qs-migrate doctor --config b.json --plan b.plan.json --bundle b.qs --step apply --step backup
 ```
 
 ### 9. Apply B with backup
@@ -200,7 +200,7 @@ qs-migrate diff --plan b.plan.json | tee evidence/b-diff-after.txt
 
 ```bash
 qs-migrate restore-plan --backup "$BACKUP" --config a.json --output restore.plan.json
-qs-migrate doctor --config a.json --plan restore.plan.json --step restore --key-arn "$KEY_ARN"
+qs-migrate doctor --config a.json --plan restore.plan.json --bundle "$BACKUP" --step restore --key-arn "$KEY_ARN"
 qs-migrate sign --plan restore.plan.json --bundle "$BACKUP" --key-arn "$KEY_ARN" \
   --signer-profile "$SIGNER" --output restore.approval.json
 ```
