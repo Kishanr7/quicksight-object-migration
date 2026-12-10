@@ -51,9 +51,28 @@ deployer `s3:PutObject` and `s3:GetObject` on the staging prefix, with the
 additional KMS permissions required by that bucket's encryption and checksum
 configuration.
 
+Staged objects under `qs-migrate/<sha256>.qs` contain the reviewed bundle. The tool does not delete them. Add an S3 Lifecycle rule to expire the prefix after your retention period.
+
+```json
+{
+  "Rules": [{
+    "ID": "expire-quicksight-staged-bundles",
+    "Status": "Enabled",
+    "Filter": {"Prefix": "qs-migrate/"},
+    "Expiration": {"Days": 30}
+  }]
+}
+```
+
+Choose a retention period that covers your replay window. For versioned buckets, configure noncurrent version expiration to remove retained versions. [S3 Lifecycle examples](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-configuration-examples.html)
+
 [QuickSight asset bundle IAM actions](https://docs.aws.amazon.com/quicksight/latest/developerguide/assetbundle-permissions.html)
 · [AWS import troubleshooting](https://repost.aws/knowledge-center/quicksight-troubleshoot-asset-bundle)
 · [Cross-account KMS key policy](https://docs.aws.amazon.com/kms/latest/developerguide/key-policy-modifying-external-accounts.html)
+
+## Retry a failed import
+
+After a terminal import failure, address the reported cause and run apply with `--import-attempt 2` or increment the last attempt number. Rerun with the same number to resume that job. Attempt 1 is the default and keeps the original job ID. A new attempt uses the same reviewed plan and any matching backup. The 13-day plan window and signed approval expiry still apply. If IAM restricts job IDs, allow the suffixed job ID for the new attempt.
 
 ## Choose the deployment approval policy
 

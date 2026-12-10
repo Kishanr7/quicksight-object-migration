@@ -189,17 +189,34 @@ field in newer plans. Regenerate the plan after aligning versions and review it 
   example `"us-east-1"`, and use principal ARNs from that region.
 - Rerun apply with the same bundle, plan, and a valid approval to resume or recheck the same
   AWS import job. Plans expire for apply after 13 days, within AWS's 14-day
-  job history. Create a fresh plan to start a new import. If export times
+  job history. If export times
   out, reuse the printed job ID with `export --resume-job ID`.
 - For bundles over 20 MiB, set `staging_bucket` to an existing bucket in
   the target account and region. Apply stores a checksum-named object under
   `qs-migrate/`. The caller needs put and read access, including checksum
-  retrieval. Configure a bucket lifecycle rule to expire staged bundles
-  after your replay window. The maximum bundle size is 1 GiB.
+  retrieval. The maximum bundle size is 1 GiB.
 - Keep reviewed plans, approvals, and bundles private in your CI artifact store. They
   contain environment resource names and may identify target principals.
 
+After a terminal import failure, address the reported cause and run apply with `--import-attempt 2` or increment the last attempt number. Rerun with the same number to resume that job. Attempt 1 is the default and keeps the original job ID. A new attempt uses the same reviewed plan and any matching backup. The 13-day plan window and signed approval expiry still apply. If IAM restricts job IDs, allow the suffixed job ID for the new attempt.
+
 ### Transport and storage
+
+Staged objects under `qs-migrate/<sha256>.qs` contain the reviewed bundle. The tool does not delete them. Add an S3 Lifecycle rule to expire the prefix after your retention period.
+
+```json
+{
+  "Rules": [{
+    "ID": "expire-quicksight-staged-bundles",
+    "Status": "Enabled",
+    "Filter": {"Prefix": "qs-migrate/"},
+    "Expiration": {"Days": 30}
+  }]
+}
+```
+
+Choose a retention period that covers your replay window. For versioned buckets, configure noncurrent version expiration to remove retained versions. [S3 Lifecycle examples](https://docs.aws.amazon.com/AmazonS3/latest/userguide/lifecycle-configuration-examples.html)
+
 
 AWS requests and export downloads require HTTPS with certificate verification.
 Downloads reject redirects to plaintext HTTP. The AWS SDK and Python's TLS

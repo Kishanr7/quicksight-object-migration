@@ -2,6 +2,7 @@
 
 ## 0.5.0
 
+- **Import retries.** Apply reports the original AWS conflict when its job never started. Use `--import-attempt N` to retry a failed import within the existing plan and approval windows.
 - **Optional approvals.** Signed KMS approval remains the default. An explicitly unsigned sandbox plan can be applied with its independently reviewed plan ID. Runner policy can require signatures or restrict unsigned deployments to named accounts.
 - **Plan preview and diff.** Plan saves its file before attempting a read-only target preview. `--offline` skips it. `qs-migrate diff` reports creates, replacements and unknowns, and returns a failure for unresolved resources.
 - **Athena.** Bind target workgroups and roles, allowlist databases, and review physical tables and custom SQL hashes. Verify checks the deployed queries. Same-account, same-region database sharing requires an explicit decision.

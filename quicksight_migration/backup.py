@@ -10,7 +10,7 @@ from pathlib import Path
 from zipfile import BadZipFile
 
 from .sql import SQL_ENGINES, archived_sql_override, connection_comparisons
-from .aws import export_assets, live_permissions, private_opener
+from .jobs import export_assets, live_permissions, private_opener
 from .model import (
     BODY_LIMIT, PERMISSION_ASSETS, Environment, ExtraRestoreGrants, MigrationError, SOURCE_PARAMETERS, approval_mode, sql_queries,
     bundle_digest, dataset_links, inspect_bundle_inventory, object_fields, plan_digest,

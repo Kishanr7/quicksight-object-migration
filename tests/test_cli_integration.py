@@ -88,6 +88,7 @@ class Sandbox(ThreadingHTTPServer):
         self.simulation_decision = "allowed"
         self.outcomes = ["SUCCESSFUL"]
         self.import_error = None
+        self.import_conflict_after_start = False
         self.lost_start_response = False
         self.drift = None
         self.download_error = False
@@ -236,6 +237,8 @@ class Handler(BaseHTTPRequestHandler):
                     job["sourceTypes"] = {name[11:-5]: json.loads(archive.read(name))["type"]
                                           for name in archive.namelist() if name.startswith("datasource/")}
             self.server.imports[payload["AssetBundleImportJobId"]] = job
+            if self.server.import_conflict_after_start:
+                return self.error("ResourceExistsException", 409)
             if self.server.lost_start_response:
                 return self.error("InternalFailureException", 500)
             return self.respond({})
@@ -348,6 +351,7 @@ class Handler(BaseHTTPRequestHandler):
         resource, _, asset_id = path.removeprefix(f"/accounts/{TARGET}/").partition("/")
         required_prefix = self.server.deploy_prefixes[self.role_key()]
         if resource == "asset-bundle-import-jobs":
+            self.server.operations.append(("describe-import-job", asset_id))
             job = self.server.imports.get(asset_id)
             if job is None:
                 return self.error("ResourceNotFoundException", 404)
@@ -565,12 +569,12 @@ class WireTests(unittest.TestCase):
                 archive.writestr(path + ".json", json.dumps(value))
         self.server.bundle = fixture.read_bytes()
 
-    def run_cli(self, verb, *args, fail=None):
+    def run_cli(self, verb, *args, fail=None, code=None):
         result = subprocess.run(
             [self.executable, verb, *(str(arg) for arg in args)], cwd=self.root, env=self.env,
             capture_output=True, text=True, timeout=20,
         )
-        self.assertEqual(result.returncode, int(fail is not None), result.stdout + result.stderr)
+        self.assertEqual(result.returncode, int(fail is not None) if code is None else code, result.stdout + result.stderr)
         if fail:
             self.assertIn(fail, result.stderr)
         return result
@@ -1554,6 +1558,64 @@ class WireTests(unittest.TestCase):
         self.apply(fail="FAILED_ROLLBACK_COMPLETED")
         self.assertFalse(self.server.calls("dashboards"))
         self.assertEqual(len(self.server.calls("import")), 1)
+
+    def check_import_start_conflicts(self, expected):
+        job_id = "qsm-" + json.loads(self.plan.read_text(encoding="utf-8"))["plan_id"]
+        self.server.import_error = ("ConflictException", 409)
+        start = len(self.server.calls("describe-import-job"))
+        result = self.apply(fail=f"AWS refused to start import job {job_id}: ConflictException: ConflictException")
+        self.assertIn("nothing was imported. Retry later with the same plan.", result.stderr)
+        self.assertEqual(self.server.calls("describe-import-job")[start:], [job_id, job_id])
+        self.assertNotIn(job_id, self.server.imports)
+
+        self.server.import_error = None
+        self.server.import_conflict_after_start = True
+        self.server.outcomes = ["IN_PROGRESS", "IN_PROGRESS", "SUCCESSFUL"]
+        self.assertIn(expected, self.apply().stdout)
+        self.assertEqual(self.server.outcomes, ["SUCCESSFUL"])
+
+    def test_forward_import_start_conflicts(self):
+        self.prepare()
+        self.generate_plan()
+        self.check_import_start_conflicts("Verified 1")
+
+    def test_restore_import_start_conflicts(self):
+        directory = self.prepare_partial_backup()
+        self.apply("--backup", directory)
+        self.bundle, = directory.glob("*.qs")
+        self.plan, self.approval = self.root / "restore.plan", self.root / "restore.approval"
+        self.run_cli("restore-plan", "--backup", self.bundle, "--config", self.config, "--output", self.plan)
+        self.sign()
+        self.check_import_start_conflicts("Verified 2 restored asset(s)")
+
+    def test_retry_failed_import_with_next_attempt(self):
+        directory = self.prepare_partial_backup()
+        self.server.outcomes = ["FAILED_ROLLBACK_COMPLETED"]
+        failure = self.apply("--backup", directory, fail="FAILED_ROLLBACK_COMPLETED")
+        self.assertIn("to retry, rerun with --import-attempt 2; the plan and approval stay valid until they expire",
+                      failure.stderr)
+        job_id = "qsm-" + json.loads(self.plan.read_text(encoding="utf-8"))["plan_id"]
+        # Model a completed rollback leaving the pre-import state in place.
+        del self.server.imports[job_id]
+        self.server.outcomes = ["SUCCESSFUL"]
+        result = self.apply("--backup", directory, "--import-attempt", 2)
+        self.assertIn("Reusing backup", result.stdout)
+        self.assertIn("Verified 1", result.stdout)
+        self.assertEqual(len(self.server.calls("backup-export")), 1)
+        ids = [job["AssetBundleImportJobId"] for job in self.server.calls("import")]
+        self.assertEqual(ids, [job_id, f"{job_id}-2"])
+        self.apply("--import-attempt", 2)
+        self.assertEqual(len(self.server.calls("import")), 2)
+
+    def test_invalid_import_attempt_rejected_before_aws(self):
+        self.prepare()
+        self.generate_plan()
+        before = list(self.server.operations)
+        for number in (0, -1, "1.5"):
+            self.run_cli("apply", "--plan", self.plan, "--bundle", self.bundle, "--import-attempt", number,
+                         fail="expected a positive integer", code=2)
+        self.apply("--import-attempt", "9" * 512, fail="too large for a QuickSight job ID")
+        self.assertEqual(self.server.operations, before)
 
     def test_timeout_then_resume_never_starts_a_second_job(self):
         self.prepare()
