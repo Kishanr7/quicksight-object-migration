@@ -12,6 +12,8 @@ verify use the AWS credential chain or named profiles. Plan needs no AWS access.
 It attempts a read-only preview with target credentials after saving the plan.
 Use `plan --offline` to skip this attempt.
 
+Version 0.5.0 requires `boto3>=1.44.19,<2` at runtime and `setuptools>=84.2.1` for source builds. Update CI images or Lambda environments pinned to older boto3 versions before upgrading.
+
 ```sh
 python -m pip install quicksight-object-migration
 ```
