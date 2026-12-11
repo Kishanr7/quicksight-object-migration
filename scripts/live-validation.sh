@@ -51,11 +51,18 @@ mkdir -p "$WORKDIR"; cd "$WORKDIR"
 
 if [ "${1:-}" = cleanup ]; then
   log "Cleanup: delete the assets this run created in the target account"
-  [ -f plan.json ] && [ -f diff.txt ] || { echo "plan.json and diff.txt not found in $WORKDIR; nothing to clean."; exit 1; }
+  [ -f plan.json ] && [ -f diff.txt ] && [ -f migration.json ] || { echo "plan.json, diff.txt and migration.json not found in $WORKDIR; nothing to clean."; exit 1; }
   if grep -q '^REPLACE' diff.txt; then
     echo "diff.txt shows REPLACE lines: this run overwrote assets that already existed."
     echo "Deleting them could destroy data you wanted. Restore from a backup or delete by hand."; exit 1
   fi
+  # The prefix used for the run is in migration.json; never trust the shell variable alone.
+  CONFIG_PREFIX="$(python -c 'import json; print(json.load(open("migration.json")).get("prefix", ""))' | tr -d '\r')"
+  if [ -n "$PREFIX" ] && [ "$PREFIX" != "$CONFIG_PREFIX" ]; then
+    echo "PREFIX=\"$PREFIX\" differs from the prefix in $WORKDIR/migration.json (\"$CONFIG_PREFIX\")."
+    echo "Refusing to guess which assets to delete. Unset PREFIX or fix it, then rerun."; exit 1
+  fi
+  PREFIX="$CONFIG_PREFIX"
   python - "$PREFIX" <<'PY' | tr -d '\r' > cleanup-list.txt
 import json, re, sys
 prefix = sys.argv[1]
@@ -63,6 +70,7 @@ for name in json.load(open("plan.json"))["planned_assets"]:
     kind, ident = re.fullmatch(r"([a-z]+)/(.+)\.json", name).groups()
     print(kind, prefix + ident)
 PY
+  echo "Prefix in use: \"${PREFIX}\" (from migration.json)"
   echo "These target assets will be deleted from account $TARGET_ACCOUNT ($TARGET_REGION):"; cat cleanup-list.txt
   confirm "Delete exactly the assets listed above?"
   for kind in dashboard analysis dataset datasource; do
