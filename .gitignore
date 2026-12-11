@@ -6,3 +6,7 @@ dist/
 *.qs
 *.plan.json
 .env
+*.pem
+*.key
+.env.*
+!.env.example
