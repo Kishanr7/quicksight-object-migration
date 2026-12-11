@@ -1,3 +1,4 @@
 include examples/*.json
 include CHANGELOG.md
-include docs/migration-setup.md docs/sandbox-test.md
+include docs/*.md
+include scripts/live-validation.sh
