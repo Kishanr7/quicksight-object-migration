@@ -10,3 +10,4 @@ dist/
 *.key
 .env.*
 !.env.example
+live-validation/
