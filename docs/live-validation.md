@@ -100,7 +100,7 @@ The independent AWS CLI checks in step 9 need `quicksight:DescribeAssetBundleImp
 
 ## Run it
 
-Export the variables, then run the script. It prints every command, and stops for you to type `yes` before anything that writes to the target.
+Export the variables, then run the script. It masks sensitive command arguments and filters account IDs, ARNs and S3 locations from command output. Inspect the full destination and bindings privately in `plan.json`. Treat any remaining output as private, especially asset IDs and service errors. The script asks for `yes` separately before export, KMS signing, each apply and each deletion.
 
 ```sh
 export SOURCE_PROFILE=qs-src SOURCE_ACCOUNT=111122223333 SOURCE_REGION=us-east-1
@@ -116,7 +116,7 @@ DRY_RUN=1 scripts/live-validation.sh   # first: print the whole sequence without
 scripts/live-validation.sh             # then: run it for real
 ```
 
-The script writes everything to `./live-validation/` (override with `WORKDIR`), with owner-only permissions. A dashboard with several data sources needs one binding per source: edit `migration.json` when the script pauses after generating it.
+Use a fresh private directory for each run. The default `./live-validation/` is gitignored. Keep any custom `WORKDIR` outside the repository. Dry runs do not generate a config. A dashboard with several data sources needs one binding per source: edit `migration.json` when the script pauses after generating it.
 
 ## Checklist
 
@@ -132,9 +132,9 @@ Tick each box and keep the output as evidence. A step passes only if the **expec
 | 6 | `doctor` on the target (plan and bundle) | Exit 0, or UNKNOWN results you have read. No DENIED lines. | ☐ |
 | 7 | `apply` (signed: `sign` first) | Prints the import job ID, then `Verified N S3 manifest binding(s).` | ☐ |
 | 8 | `verify` | Same verified line. Exit 0. | ☐ |
-| 9 | AWS CLI read-back | Job `SUCCESSFUL`, dashboard `CREATION_SUCCESSFUL`, data source manifest equal to `TARGET_MANIFEST`. | ☐ |
+| 9 | AWS CLI read-back | Job `SUCCESSFUL`, dashboard `CREATION_SUCCESSFUL`, the script reports that the manifest matches `TARGET_MANIFEST` without printing its location. | ☐ |
 | 10 | Rerun `apply` | Reuses the same import job ID; no second job is created; verification passes. | ☐ |
-| 11 | Tampered plan | `apply` is refused with `plan is unsupported or changed after creation` before any AWS call. | ☐ |
+| 11 | Tampered plan | The same plan loader used by apply reports `changed after creation` for a modified region. This runs offline without invoking apply. | ☐ |
 | 12 | Open the dashboard as a reader in the target console | It renders and shows the **target** data, not the source data. (Not checkable by the tool.) | ☐ |
 
 Record, for the write-up: the plan ID, the import job ID, UTC times, the tool version (`qs-migrate --version`), and anything unexpected, with the exact error text. If a step fails, stop and fix it; do not work around a refused plan.
@@ -145,7 +145,7 @@ It shows that, for this one dashboard, the real QuickSight asset bundle APIs acc
 
 ## Clean up
 
-1. **Target assets.** Run `scripts/live-validation.sh cleanup`. It lists exactly the assets in the plan (with your prefix), asks you to confirm, and deletes the dashboard, analysis, dataset and data source by ID. It refuses to run if the `diff` output shows any `REPLACE`, because those assets existed before and deleting them could destroy data. Other asset types it lists are for you to delete by hand.
+1. **Target assets.** Run `scripts/live-validation.sh cleanup`. The profile, account, region and prefix must match the saved config and reviewed plan. The script requires a complete CREATE-only inventory in `diff.txt` and a matching `applied.txt` recorded after successful apply. Older runs without this evidence require manual review. These local files cannot prove ownership if someone recreated an asset since the run. Check the list privately and stop if unsure. Confirm the list and each dashboard, analysis, dataset or data source deletion separately. Other types are listed for manual review. Starting deletion consumes the record, so an interrupted cleanup also requires manual review.
 2. **Local files.** Delete `./live-validation/`. The bundle, plan and approval contain resource names and principals.
 3. **Staged objects.** If you used a `staging_bucket`, remove `s3://BUCKET/qs-migrate/`. The tool never deletes them; see [the lifecycle rule](operations.md#large-bundles-and-staging).
 4. **Test infrastructure you created.** The S3 manifests and data, the QuickSight S3 access role, the deploy and approver roles, and the profiles. If you created a KMS key only for this, schedule its deletion: `aws kms schedule-key-deletion --key-id KEY_ID --pending-window-in-days 7` (7 days is the minimum).

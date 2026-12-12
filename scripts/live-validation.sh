@@ -25,21 +25,38 @@ SIGNER_PROFILE="${SIGNER_PROFILE:-}"      # AWS profile allowed to kms:Sign (sig
 WORKDIR="${WORKDIR:-./live-validation}"
 
 log() { printf '\n== %s\n' "$*"; }
-run() { printf '+'; printf ' %q' "$@"; printf '\n'; if [ "$DRY_RUN" != 1 ]; then "$@"; fi; }
+GUARD="$(cd "$(dirname "$0")" && pwd)/live_validation.py"
+guard() { python "$GUARD" "$@"; }
+show() {
+  local arg hide=0
+  printf '+'
+  for arg in "$@"; do
+    if [ "$hide" = 1 ]; then printf ' <redacted>'; hide=0; continue; fi
+    printf ' %q' "$arg"
+    case "$arg" in
+      --profile|--signer-profile|--aws-account-id|--key-arn|--trusted-key-arn) hide=1 ;;
+    esac
+  done
+  printf '\n'
+}
+run() {
+  show "$@"
+  if [ "$DRY_RUN" != 1 ]; then "$@" 2>&1 | guard redact; fi
+}
 confirm() {
   if [ "$DRY_RUN" = 1 ]; then echo "[dry run] would ask: $1"; return 0; fi
   local answer; read -r -p "$1 Type yes to continue: " answer </dev/tty
   [ "$answer" = yes ] || { echo "Stopped."; exit 1; }
 }
 plan_id() {
-  if [ -f plan.json ]; then
+  if [ "$DRY_RUN" != 1 ] && [ -f plan.json ]; then
     python -c 'import json,sys; print(json.load(open(sys.argv[1]))["plan_id"])' plan.json | tr -d '\r'
   else echo "<plan-id>"; fi
 }
 aws_target() { run aws "$1" "$2" --profile "$TARGET_PROFILE" --region "$TARGET_REGION" --aws-account-id "$TARGET_ACCOUNT" "${@:3}"; }
 doctor() {  # exit 0 = ok, 1 = a permission is denied, 2 = some results are unknown
-  local rc=0; printf '+ qs-migrate doctor %s\n' "$*"
-  if [ "$DRY_RUN" != 1 ]; then qs-migrate doctor "$@" || rc=$?; fi
+  local rc=0
+  run qs-migrate doctor "$@" || rc=$?
   case $rc in
     0) ;;
     2) confirm "doctor could not decide some checks (see UNKNOWN above)." ;;
@@ -52,45 +69,30 @@ mkdir -p "$WORKDIR"; cd "$WORKDIR"
 if [ "${1:-}" = cleanup ]; then
   log "Cleanup: delete the assets this run created in the target account"
   [ -f plan.json ] && [ -f diff.txt ] && [ -f migration.json ] || { echo "plan.json, diff.txt and migration.json not found in $WORKDIR; nothing to clean."; exit 1; }
-  if grep -q '^REPLACE' diff.txt; then
-    echo "diff.txt shows REPLACE lines: this run overwrote assets that already existed."
-    echo "Deleting them could destroy data you wanted. Restore from a backup or delete by hand."; exit 1
-  fi
-  # The prefix used for the run is in migration.json; never trust the shell variable alone.
-  CONFIG_PREFIX="$(python -c 'import json; print(json.load(open("migration.json")).get("prefix", ""))' | tr -d '\r')"
-  if [ -n "$PREFIX" ] && [ "$PREFIX" != "$CONFIG_PREFIX" ]; then
-    echo "PREFIX=\"$PREFIX\" differs from the prefix in $WORKDIR/migration.json (\"$CONFIG_PREFIX\")."
-    echo "Refusing to guess which assets to delete. Unset PREFIX or fix it, then rerun."; exit 1
-  fi
-  PREFIX="$CONFIG_PREFIX"
-  python - "$PREFIX" <<'PY' | tr -d '\r' > cleanup-list.txt
-import json, re, sys
-prefix = sys.argv[1]
-for name in json.load(open("plan.json"))["planned_assets"]:
-    kind, ident = re.fullmatch(r"([a-z]+)/(.+)\.json", name).groups()
-    print(kind, prefix + ident)
-PY
-  echo "Prefix in use: \"${PREFIX}\" (from migration.json)"
-  echo "These target assets will be deleted from account $TARGET_ACCOUNT ($TARGET_REGION):"; cat cleanup-list.txt
-  confirm "Delete exactly the assets listed above?"
+  assets="$(guard cleanup | tr -d '\r')"
+  echo "Reviewed target matches. Planned assets (only supported types will be deleted):"
+  printf '%s\n' "$assets"
+  confirm "Delete the supported assets listed above?"
+  if [ "$DRY_RUN" != 1 ]; then mv applied.txt cleanup-started.txt; fi
   for kind in dashboard analysis dataset datasource; do
     while read -r k ident; do
       [ "$k" = "$kind" ] || continue
+      confirm "Delete $kind $ident?"
       case $kind in
         dashboard)  aws_target quicksight delete-dashboard --dashboard-id "$ident" ;;
         analysis)   aws_target quicksight delete-analysis --analysis-id "$ident" --force-delete-without-recovery ;;
         dataset)    aws_target quicksight delete-data-set --data-set-id "$ident" ;;
         datasource) aws_target quicksight delete-data-source --data-source-id "$ident" ;;
       esac
-    done < cleanup-list.txt
+    done <<< "$assets"
   done
-  grep -Ev '^(dashboard|analysis|dataset|datasource) ' cleanup-list.txt | sed 's/^/Delete by hand (not handled here): /' || true
+  grep -Ev '^(dashboard|analysis|dataset|datasource) ' <<< "$assets" | sed 's/^/Delete by hand (not handled here): /' || true
   echo "Also remove: local files in $WORKDIR, any staged objects under qs-migrate/, test IAM roles and the test KMS key (see docs/live-validation.md)."
   exit 0
 fi
 
 log "0. Config"
-if [ ! -f migration.json ]; then
+if [ "$DRY_RUN" != 1 ] && [ ! -f migration.json ]; then
   python - <<'PY'
 import json, os
 env = os.environ
@@ -114,31 +116,23 @@ log "1. Doctor on the source runner (read-only)"
 doctor --config migration.json --step export
 
 log "2. Export from the source (read-only on the source account; creates an export job)"
+confirm "Start the source export job?"
 run qs-migrate export --config migration.json --output dashboards.qs
 
 log "3. Plan (reads the target to preview; writes nothing to AWS)"
 run qs-migrate plan --config migration.json --bundle dashboards.qs --output plan.json
 
 log "4. Review the plan: destination, assets and bindings"
-if [ "$DRY_RUN" != 1 ]; then
-  python - <<'PY'
-import json
-plan = json.load(open("plan.json"))
-print("plan_id    :", plan["plan_id"])
-print("target     :", plan["target"])
-print("approval   :", plan.get("approval", "signed"))
-print("assets     :", *plan["planned_assets"], sep="\n  ")
-print("bindings   :")
-for dashboard, bindings in plan["expected_bindings"].items():
-    for binding in bindings:
-        print("  ", dashboard, "->", " -> ".join(binding["path"]), ":", binding.get("manifest") or binding)
-PY
-fi
+if [ "$DRY_RUN" != 1 ]; then guard review; fi
+echo "Inspect the private plan.json locally for exact bindings and destination."
 confirm "Do the target, assets and bindings above match what you intend to deploy?"
 
 log "5. Diff: which target assets would be created or replaced"
-printf '+ qs-migrate diff --plan plan.json | tee diff.txt\n'
-if [ "$DRY_RUN" != 1 ]; then qs-migrate diff --plan plan.json | tee diff.txt; fi
+show qs-migrate diff --plan plan.json
+if [ "$DRY_RUN" != 1 ]; then
+  qs-migrate diff --plan plan.json 2>&1 | guard diff
+  reviewed="$(guard receipt | tr -d '\r')"
+fi
 echo "For a clean first run every line should say CREATE. A REPLACE line overwrites an existing target asset."
 confirm "Is the diff what you expect?"
 
@@ -147,10 +141,10 @@ DOCTOR_KEY=()
 [ -z "$APPROVAL_KEY_ARN" ] || DOCTOR_KEY=(--key-arn "$APPROVAL_KEY_ARN")
 doctor --config migration.json --plan plan.json --bundle dashboards.qs --step apply --step verify ${DOCTOR_KEY[@]+"${DOCTOR_KEY[@]}"}
 
-log "7. Apply (WRITES to target account $TARGET_ACCOUNT in $TARGET_REGION)"
-confirm "About to import into the target account."
+log "7. Apply (WRITES to the reviewed target)"
 if [ -n "$APPROVAL_KEY_ARN" ]; then
   : "${SIGNER_PROFILE:?set SIGNER_PROFILE for the signed path}"
+  confirm "Sign the reviewed plan with KMS?"
   run qs-migrate sign --plan plan.json --bundle dashboards.qs --signer-profile "$SIGNER_PROFILE" \
     --key-arn "$APPROVAL_KEY_ARN" --output approval.json
   APPLY_AUTH=(--approval approval.json --trusted-key-arn "$APPROVAL_KEY_ARN")
@@ -160,7 +154,13 @@ else
   else read -r -p "Paste the plan_id you reviewed in step 4: " REVIEWED_ID </dev/tty; fi
   APPLY_AUTH=(--unsigned-plan-id "$REVIEWED_ID")
 fi
+confirm "Import the reviewed plan into the target?"
+if [ "$DRY_RUN" != 1 ]; then
+  [ "$reviewed" = "$(guard receipt | tr -d '\r')" ] || { echo "Plan or diff changed."; exit 1; }
+fi
 run qs-migrate apply --plan plan.json --bundle dashboards.qs "${APPLY_AUTH[@]}"
+
+if [ "$DRY_RUN" != 1 ]; then printf '%s\n' "$reviewed" > applied.txt; fi
 
 log "8. Verify (read-only)"
 run qs-migrate verify --plan plan.json
@@ -172,25 +172,19 @@ aws_target quicksight describe-asset-bundle-import-job --asset-bundle-import-job
   --query JobStatus --output text
 aws_target quicksight describe-dashboard --dashboard-id "$TARGET_DASHBOARD" \
   --query 'Dashboard.Version.Status' --output text
-aws_target quicksight describe-data-source --data-source-id "$TARGET_SOURCE" \
-  --query 'DataSource.[Status,DataSourceParameters.S3Parameters.ManifestFileLocation]' --output json
-echo "Expect SUCCESSFUL, CREATION_SUCCESSFUL, and the target manifest $TARGET_MANIFEST."
+manifest_cmd=(aws quicksight describe-data-source --profile "$TARGET_PROFILE" --region "$TARGET_REGION"
+  --aws-account-id "$TARGET_ACCOUNT" --data-source-id "$TARGET_SOURCE"
+  --query 'DataSource.[Status,DataSourceParameters.S3Parameters.ManifestFileLocation]' --output json)
+show "${manifest_cmd[@]}"
+if [ "$DRY_RUN" != 1 ]; then "${manifest_cmd[@]}" 2>&1 | guard manifest; fi
+echo "Expect SUCCESSFUL, CREATION_SUCCESSFUL and a matching manifest."
 
 log "10. Rerun apply: it must resume the existing job and import nothing new"
 confirm "Rerun the same apply command?"
 run qs-migrate apply --plan plan.json --bundle dashboards.qs "${APPLY_AUTH[@]}"
 
-log "11. A tampered plan must be refused before any AWS call"
-if [ "$DRY_RUN" != 1 ]; then
-  python - <<'PY'
-import json
-plan = json.load(open("plan.json")); plan["target"]["region"] = "us-west-2"
-json.dump(plan, open("tampered.plan.json", "w"))
-PY
-  if qs-migrate apply --plan tampered.plan.json --bundle dashboards.qs "${APPLY_AUTH[@]}"; then
-    echo "FAIL: a tampered plan was accepted"; exit 1
-  else echo "OK: the tampered plan was refused"; fi
-else echo "+ (tamper with a copy of plan.json and expect apply to refuse it)"; fi
+log "11. Check the plan loader offline with a changed target region"
+if [ "$DRY_RUN" != 1 ]; then guard tamper; fi
 
 log "Done"
 echo "Now open the dashboard in the target QuickSight console as a reader and confirm it shows the target data."
