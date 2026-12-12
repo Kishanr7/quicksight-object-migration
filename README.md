@@ -2,13 +2,42 @@
 
 [![Checks](https://github.com/Kishanr7/quicksight-object-migration/actions/workflows/checks.yml/badge.svg)](https://github.com/Kishanr7/quicksight-object-migration/actions/workflows/checks.yml)
 
-**`qs-migrate` promotes Amazon QuickSight dashboards and analyses between AWS accounts or regions as a reviewed, verifiable plan instead of a manual export and import.**
+Promoting Amazon QuickSight assets from a development AWS account to a production account is hard because dashboards and analyses depend on datasets and data sources. A dashboard can look right in production while still reading development data. Teams often rebuild assets by hand or rely on fragile workarounds. I ran into this problem on two client projects at two consulting firms and built the first version of this pipeline in pure Python.
 
-- **Manual promotion has no record and no check.** `qs-migrate` produces a plan you review and approve, pins it by SHA-256, and reads the target back afterwards.
-- **Imported data sources keep pointing at the old environment.** Every data source needs an explicit target binding (S3 manifest, Athena workgroup, or a Redshift, RDS or Aurora connection). The plan rejects bundles that don't match, and verify compares the deployed settings with the plan.
-- **Permissions get lost.** Exports carry no source permissions. You declare the target grants in the config, and verify reads back the ones the plan sets.
+`qs-migrate` uses AWS's `StartAssetBundleExportJob` and `StartAssetBundleImportJob` APIs to move the assets. It asks QuickSight to include dependencies, shows reviewers which data sources the target will use, and checks that the bundle matches the approved plan. After import, it reads back the deployed connections and any permissions specified in the plan.
 
-Flow: `export` → `plan` → `sign` → `apply` → `verify`. Approval is a detached AWS KMS signature over the whole plan, required by default.
+## 30-second quickstart
+
+With Python 3.10 or newer, install the [PyPI release](https://pypi.org/project/quicksight-object-migration/).
+
+```sh
+python -m pip install quicksight-object-migration
+```
+
+For one S3-backed dashboard, start with the exported bundle, reviewed plan and signed approval from the [0.4.1 workflow](https://github.com/Kishanr7/quicksight-object-migration/blob/v0.4.1/README.md). Use the same version for every step. With target AWS credentials configured and `APPROVAL_KEY_ARN` set to the trusted signing key, this command imports the dashboard and verifies it.
+
+```sh
+qs-migrate apply --plan prod.plan.json --bundle dashboards.qs \
+  --approval prod.approval.json --trusted-key-arn "$APPROVAL_KEY_ARN"
+```
+
+For one S3 binding, expect output like this with the identifiers redacted.
+
+```text
+Import job qsm-<plan_id> in <target_account>/<region>
+Verified 1 S3 manifest binding(s).
+```
+
+## What it handles
+
+- **PyPI 0.4.1** promotes S3-backed dashboards, checks signed approvals and verifies target S3 manifests and explicit permissions.
+- **0.5.0 on `main`** adds analyses, Athena, Redshift, RDS, Aurora, PostgreSQL and MySQL. It can preview replacements, back up existing assets and refresh SPICE datasets.
+
+## Limits
+
+- You supply a target connection for every data source. The tool rejects unsupported source types and bundles that include source permissions.
+- Athena datasets keep their table names and custom SQL. Changing the workgroup alone can leave production querying development tables.
+- Verification checks connections and explicit grants. You still need to check the data, dashboard rendering and access as a reader.
 
 ## Install
 
