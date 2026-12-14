@@ -27,22 +27,42 @@ def redact(lines):
         print(line, end="", flush=True)
 
 
+def check_unsigned():
+    from quicksight_migration.aws import check_unsigned_runner
+    from quicksight_migration.model import MigrationError
+
+    try:
+        check_unsigned_runner(os.environ["TARGET_ACCOUNT"])
+    except MigrationError as exc:
+        sys.exit(str(exc).replace(os.environ["TARGET_ACCOUNT"], "<account>"))
+
+
+def check_status(kind, status):
+    successful = ("SUCCESSFUL",) if kind == "job" else ("CREATION_SUCCESSFUL", "UPDATE_SUCCESSFUL")
+    if status not in successful:
+        label = status if isinstance(status, str) and re.fullmatch("[A-Z_]+", status) else "unknown"
+        sys.exit(f"Target {kind} status is {label}. Stopping validation.")
+    print(kind, status)
+
+
 def check_manifest():
     status, location = json.load(sys.stdin)
+    check_status("data source", status)
     if f"s3://{location['Bucket']}/{location['Key']}" != os.environ["TARGET_MANIFEST"]:
         sys.exit("Target data source manifest differs from TARGET_MANIFEST.")
-    print(status, "manifest matches TARGET_MANIFEST")
+    print("manifest matches TARGET_MANIFEST")
 
 
 def checked_plan():
-    from quicksight_migration.model import load_plan
+    from quicksight_migration.model import Environment, load_plan, read_json
 
     plan = load_plan(Path("plan.json"))
-    config = json.loads(Path("migration.json").read_text())
-    target = {"profile": os.environ["TARGET_PROFILE"], "account_id": os.environ["TARGET_ACCOUNT"],
-              "region": os.environ["TARGET_REGION"]}
-    if plan["target"] != target or config["target"] != target:
-        sys.exit("Target profile, account or region differs from the config or plan.")
+    config = read_json(Path("migration.json"))
+    planned = Environment.parse(plan["target"], "plan target")
+    configured = Environment.parse(config["target"], "config target")
+    if (planned != configured or planned.profile != os.environ["TARGET_PROFILE"]
+            or planned.key() != (os.environ["TARGET_ACCOUNT"], os.environ["TARGET_REGION"])):
+        sys.exit("Target profile, account, region or identity region differs from the config or plan.")
     prefix = plan["override_parameters"].get("ResourceIdOverrideConfiguration", {}).get("PrefixForAllResources", "")
     if prefix != config.get("prefix", "") or (os.environ.get("PREFIX") or prefix) != prefix:
         sys.exit("PREFIX differs from the prefix in the config or plan.")
@@ -84,8 +104,9 @@ def cleanup(plan):
     proof = Path("applied.txt")
     if not proof.exists() or proof.read_text().strip() != receipt(plan):
         sys.exit("Missing or mismatched successful apply record. Refusing cleanup.")
-    for label in labels:
-        print(label.replace("/", " ", 1))
+    # Private input for the shell. Only display the filtered copy.
+    for number, label in enumerate(labels, 1):
+        print(number, label.replace("/", " ", 1))
 
 
 def tamper(plan):
@@ -107,6 +128,10 @@ def tamper(plan):
 def main(command):
     if command == "redact":
         return redact(sys.stdin)
+    if command == "unsigned":
+        return check_unsigned()
+    if command in ("job", "dashboard"):
+        return check_status(command, sys.stdin.read().strip())
     if command == "manifest":
         return check_manifest()
     plan = checked_plan()
@@ -121,7 +146,7 @@ def main(command):
     elif command == "review":
         print("Plan", plan["plan_id"], "approval", plan.get("approval", "signed"))
         print("Target matches the supplied profile, account and region.")
-        print(*inventory(plan), sep="\n")
+        redact(label + "\n" for label in inventory(plan))
     else:
         sys.exit("Unknown validation step")
 

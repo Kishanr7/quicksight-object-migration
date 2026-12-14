@@ -15,7 +15,11 @@ The automated tests run the real CLI against a local, TLS-served stand-in for AW
 
 ## IAM permissions
 
-These policies list the actions `qs-migrate doctor` checks for this scenario. They are a starting point, not an AWS-tested minimum. **Run `doctor` first**: it prints every action and resource it needs for your actual plan and simulates them against your role. Replace the placeholders in capitals.
+These examples cover one S3-backed dashboard with an inline bundle and the default namespace. They still need live validation. Replace uppercase placeholders with your own values privately.
+
+The statements starting with `Doctor` allow diagnostic reads. A denied diagnostic read stops this script even when export or import would otherwise work. Set each namespace resource to the account’s QuickSight identity region. It defaults to the deployment region. If they differ, set `identity_region` in the corresponding section of `migration.json` and adjust that namespace resource accordingly.
+
+For IAM simulation, optionally allow each runner `iam:SimulatePrincipalPolicy` on its own IAM identity and `iam:GetRole` on its own role to resolve role paths. Without simulation, review the UNKNOWN actions before continuing. The source check can also report UNKNOWN until a bundle inventories all dependencies.
 
 **Source role** (export only):
 
@@ -23,6 +27,18 @@ These policies list the actions `qs-migrate doctor` checks for this scenario. Th
 {
   "Version": "2012-10-17",
   "Statement": [
+    {
+      "Sid": "DoctorAccountReads",
+      "Effect": "Allow",
+      "Action": ["quicksight:DescribeAccountSettings", "quicksight:ListDataSources"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DoctorNamespace",
+      "Effect": "Allow",
+      "Action": "quicksight:DescribeNamespace",
+      "Resource": "arn:aws:quicksight:SOURCE_REGION:SOURCE_ACCOUNT:namespace/default"
+    },
     {
       "Sid": "ExportJob",
       "Effect": "Allow",
@@ -56,11 +72,24 @@ These policies list the actions `qs-migrate doctor` checks for this scenario. Th
   "Version": "2012-10-17",
   "Statement": [
     {
+      "Sid": "DoctorAccountReads",
+      "Effect": "Allow",
+      "Action": ["quicksight:DescribeAccountSettings", "quicksight:ListDataSources"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "DoctorNamespace",
+      "Effect": "Allow",
+      "Action": "quicksight:DescribeNamespace",
+      "Resource": "arn:aws:quicksight:TARGET_REGION:TARGET_ACCOUNT:namespace/default"
+    },
+    {
       "Sid": "ImportJob",
       "Effect": "Allow",
       "Action": ["quicksight:StartAssetBundleImportJob", "quicksight:DescribeAssetBundleImportJob"],
       "Resource": "arn:aws:quicksight:TARGET_REGION:TARGET_ACCOUNT:asset-bundle-import-job/*"
     },
+    {"Sid": "CreateDataSource", "Effect": "Allow", "Action": "quicksight:CreateDataSource", "Resource": "*"},
     {
       "Sid": "ManageImportedAssets",
       "Effect": "Allow",
@@ -70,7 +99,7 @@ These policies list the actions `qs-migrate doctor` checks for this scenario. Th
         "quicksight:DescribeDataSet", "quicksight:CreateDataSet", "quicksight:UpdateDataSet", "quicksight:DeleteDataSet",
         "quicksight:DescribeDataSetRefreshProperties", "quicksight:PutDataSetRefreshProperties",
         "quicksight:DeleteDataSetRefreshProperties", "quicksight:PassDataSet",
-        "quicksight:DescribeDataSource", "quicksight:CreateDataSource", "quicksight:UpdateDataSource",
+        "quicksight:DescribeDataSource", "quicksight:UpdateDataSource",
         "quicksight:DeleteDataSource", "quicksight:PassDataSource"
       ],
       "Resource": [
@@ -87,18 +116,28 @@ These policies list the actions `qs-migrate doctor` checks for this scenario. Th
       "Resource": "arn:aws:iam::TARGET_ACCOUNT:role/QUICKSIGHT_S3_ROLE",
       "Condition": {"StringEquals": {"iam:PassedToService": "quicksight.amazonaws.com"}}
     },
+    {
+      "Sid": "DoctorApprovalKey",
+      "Effect": "Allow",
+      "Action": ["kms:DescribeKey", "kms:GetPublicKey"],
+      "Resource": "APPROVAL_KEY_ARN"
+    },
     {"Sid": "VerifyApproval", "Effect": "Allow", "Action": "kms:Verify", "Resource": "APPROVAL_KEY_ARN"}
   ]
 }
 ```
 
-Drop `PassTheS3AccessRole` if the binding sets no `role_arn`, and `VerifyApproval` on the unsigned sandbox path. Add analysis, theme and refresh-schedule actions if the bundle contains them; `doctor` lists them.
+The [QuickSight IAM reference](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonquicksight.html) lists no resource type for `CreateDataSource`. Its separate statement uses `Resource: "*"` so the other asset operations stay scoped.
+
+Drop `PassTheS3AccessRole` if the binding sets no `role_arn`. For an unsigned run omit both `VerifyApproval` and `DoctorApprovalKey`. Add analysis, theme and refresh-schedule actions if the bundle contains them; `doctor` lists them.
 
 **Approver role** (signed path only): `kms:Sign` on the approval key. Keep it separate from the deploy role.
 
 The independent AWS CLI checks in step 9 need `quicksight:DescribeAssetBundleImportJob`, `DescribeDashboard` and `DescribeDataSource` on the target. The cleanup step needs the `Delete*` actions above.
 
 ## Run it
+
+For unsigned runs, the script checks the runner’s policy before contacting AWS, including during a dry run. `QS_MIGRATE_REQUIRE_SIGNED=1` blocks unsigned runs. An unset `QS_MIGRATE_UNSIGNED_ACCOUNTS` defaults to the selected target. An empty or malformed list, or a list that excludes the target, stops the run. A signed run uses the approval key independently of the unsigned allowlist.
 
 Export the variables, then run the script. It masks sensitive command arguments and filters account IDs, ARNs and S3 locations from command output. Inspect the full destination and bindings privately in `plan.json`. Treat any remaining output as private, especially asset IDs and service errors. The script asks for `yes` separately before export, KMS signing, each apply and each deletion.
 
@@ -126,13 +165,13 @@ Tick each box and keep the output as evidence. A step passes only if the **expec
 | --- | --- | --- | --- |
 | 1 | `doctor --step export` on the source | Exit 0, or UNKNOWN results you have read. No DENIED lines. | ☐ |
 | 2 | `export` | Writes `dashboards.qs`; the export job ID is printed. | ☐ |
-| 3 | `plan` | Prints the plan ID, the target account and region, and one `dashboard -> dataset -> data source: manifest` line per binding. Your target manifest appears, not the source one. | ☐ |
+| 3 | `plan` | Check the plan ID and binding paths. Confirm the target account, region and manifest privately in `plan.json` because the displayed values are masked. | ☐ |
 | 4 | Review `plan.json` | Only the assets you expect. Approval mode matches your intent (`signed`, or `none` for the sandbox path). | ☐ |
 | 5 | `diff` | Every line is `CREATE` on a first run. A `REPLACE` line means a target asset with that ID already exists. | ☐ |
 | 6 | `doctor` on the target (plan and bundle) | Exit 0, or UNKNOWN results you have read. No DENIED lines. | ☐ |
 | 7 | `apply` (signed: `sign` first) | Prints the import job ID, then `Verified N S3 manifest binding(s).` | ☐ |
 | 8 | `verify` | Same verified line. Exit 0. | ☐ |
-| 9 | AWS CLI read-back | Job `SUCCESSFUL`, dashboard `CREATION_SUCCESSFUL`, the script reports that the manifest matches `TARGET_MANIFEST` without printing its location. | ☐ |
+| 9 | AWS CLI read-back | The job must be `SUCCESSFUL`. The dashboard and data source must each be `CREATION_SUCCESSFUL` or `UPDATE_SUCCESSFUL`. The script stops on any other status or a manifest mismatch. | ☐ |
 | 10 | Rerun `apply` | Reuses the same import job ID; no second job is created; verification passes. | ☐ |
 | 11 | Tampered plan | The same plan loader used by apply reports `changed after creation` for a modified region. This runs offline without invoking apply. | ☐ |
 | 12 | Open the dashboard as a reader in the target console | It renders and shows the **target** data, not the source data. (Not checkable by the tool.) | ☐ |
@@ -145,7 +184,7 @@ It shows that, for this one dashboard, the real QuickSight asset bundle APIs acc
 
 ## Clean up
 
-1. **Target assets.** Run `scripts/live-validation.sh cleanup`. The profile, account, region and prefix must match the saved config and reviewed plan. The script requires a complete CREATE-only inventory in `diff.txt` and a matching `applied.txt` recorded after successful apply. Older runs without this evidence require manual review. These local files cannot prove ownership if someone recreated an asset since the run. Check the list privately and stop if unsure. Confirm the list and each dashboard, analysis, dataset or data source deletion separately. Other types are listed for manual review. Starting deletion consumes the record, so an interrupted cleanup also requires manual review.
+1. **Target assets.** Run `scripts/live-validation.sh cleanup`. The profile, account, region and prefix must match the saved config and reviewed plan. The script requires a complete CREATE-only inventory in `diff.txt` and a matching `applied.txt` recorded after successful apply. Older runs without this evidence require manual review. These local files cannot prove ownership if someone recreated an asset since the run. The displayed list masks account IDs even inside asset names. Match each numbered prompt to the exact ID on that line of the private `diff.txt` and stop if unsure. Confirm the list and each dashboard, analysis, dataset or data source deletion separately. Other types are listed for manual review. Starting deletion consumes the record, so an interrupted cleanup also requires manual review.
 2. **Local files.** Delete `./live-validation/`. The bundle, plan and approval contain resource names and principals.
 3. **Staged objects.** If you used a `staging_bucket`, remove `s3://BUCKET/qs-migrate/`. The tool never deletes them; see [the lifecycle rule](operations.md#large-bundles-and-staging).
 4. **Test infrastructure you created.** The S3 manifests and data, the QuickSight S3 access role, the deploy and approver roles, and the profiles. If you created a KMS key only for this, schedule its deletion: `aws kms schedule-key-deletion --key-id KEY_ID --pending-window-in-days 7` (7 days is the minimum).

@@ -1,4 +1,4 @@
-"""Dry-run checks of the live-validation cleanup guard. Nothing here contacts AWS."""
+"""Offline checks of live validation and cleanup. Nothing here contacts AWS."""
 import hashlib
 import json
 import os
@@ -38,7 +38,8 @@ class CleanupGuardTests(unittest.TestCase):
                     "DASHBOARD_ID": "sales", "SOURCE_DATASOURCE_ID": "orders",
                     "TARGET_MANIFEST": "s3://example-private/manifest.json",
                     "APPROVAL_KEY_ARN": "arn:test:kms:region:fake:key/example", "SIGNER_PROFILE": "test-signer"}
-        self.env.pop("PREFIX", None)
+        for name in ("PREFIX", "QS_MIGRATE_REQUIRE_SIGNED", "QS_MIGRATE_UNSIGNED_ACCOUNTS"):
+            self.env.pop(name, None)
 
     def invoke(self, *args, stdin=None):
         result = subprocess.run(args, cwd=self.work, env=self.env, input=stdin, capture_output=True,
@@ -70,6 +71,53 @@ class CleanupGuardTests(unittest.TestCase):
             self.env["PREFIX"] = env_prefix
         self.env.update(changes)
         return self.invoke(BASH, SCRIPT.as_posix(), "cleanup")
+
+    def test_unsigned_runner_policy_checked_before_doctor(self):
+        self.env.pop("APPROVAL_KEY_ARN")
+        for value in (self.env["SOURCE_ACCOUNT"], "", "malformed"):
+            with self.subTest(value=value):
+                self.env["QS_MIGRATE_UNSIGNED_ACCOUNTS"] = value
+                code, output = self.invoke(BASH, SCRIPT.as_posix())
+                self.assertNotEqual(code, 0)
+                self.assertIn("QS_MIGRATE_UNSIGNED_ACCOUNTS", output)
+                self.assertNotIn(self.env["TARGET_ACCOUNT"], output)
+                self.assertNotIn("qs-migrate doctor", output)
+
+    def test_unsigned_runner_defaults_and_explicit_allowlist(self):
+        self.env.pop("APPROVAL_KEY_ARN")
+        for value in (None, self.env["SOURCE_ACCOUNT"] + ", " + self.env["TARGET_ACCOUNT"]):
+            with self.subTest(value=value):
+                if value is not None:
+                    self.env["QS_MIGRATE_UNSIGNED_ACCOUNTS"] = value
+                code, output = self.invoke(BASH, SCRIPT.as_posix())
+                self.assertEqual(code, 0, output)
+                self.assertIn("--unsigned-plan-id", output)
+
+    def test_signed_only_policy_and_signed_run(self):
+        self.env.update(QS_MIGRATE_REQUIRE_SIGNED="1", QS_MIGRATE_UNSIGNED_ACCOUNTS=self.env["SOURCE_ACCOUNT"])
+        code, output = self.invoke(BASH, SCRIPT.as_posix())
+        self.assertEqual(code, 0, output)
+        self.assertIn("qs-migrate sign", output)
+        self.env.pop("APPROVAL_KEY_ARN")
+        code, output = self.invoke(BASH, SCRIPT.as_posix())
+        self.assertNotEqual(code, 0)
+        self.assertIn("QS_MIGRATE_REQUIRE_SIGNED", output)
+        self.assertNotIn("qs-migrate doctor", output)
+
+    def test_identity_region_must_match_plan_and_config(self):
+        self.target["identity_region"] = "us-east-1"
+        code, output = self.cleanup()
+        self.assertEqual(code, 0, output)
+        self.assertIn("--dashboard-id qa-sales", output)
+        self.assertEqual(self.guard("review")[0], 0)
+        config = self.work / "migration.json"
+        changed = json.loads(config.read_text())
+        changed["target"]["identity_region"] = "eu-west-1"
+        config.write_text(json.dumps(changed))
+        for step in ("review", "cleanup"):
+            code, output = self.guard(step)
+            self.assertNotEqual(code, 0)
+            self.assertIn("identity region", output)
 
     def test_cleanup_requires_matching_destination(self):
         for field in ("TARGET_PROFILE", "TARGET_ACCOUNT", "TARGET_REGION"):
@@ -116,6 +164,45 @@ class CleanupGuardTests(unittest.TestCase):
         self.assertIn("DENIED", filtered)
         for value in ("example-private", "other-private", self.target["account_id"], "arn:test", "test-signer"):
             self.assertNotIn(value, output + filtered)
+
+    def test_embedded_account_is_private_in_commands_inventory_and_cleanup(self):
+        account = self.target["account_id"]
+        prefix = f"team-{account}-"
+        self.env["PREFIX"] = prefix
+        code, output = self.invoke(BASH, SCRIPT.as_posix())
+        self.assertEqual(code, 0)
+        self.assertNotIn(account, output)
+        self.assertIn("--dashboard-id team-<account>-sales", output)
+        code, output = self.cleanup(config_prefix=prefix)
+        self.assertEqual(code, 0)
+        self.assertNotIn(account, output)
+        self.assertIn("1 dashboard team-<account>-sales", output)
+        self.assertIn("Delete the dashboard on line 1 of diff.txt?", output)
+        self.assertIn("--dashboard-id team-<account>-sales", output)
+        code, output = self.guard("review")
+        self.assertEqual(code, 0)
+        self.assertNotIn(account, output)
+        self.assertIn("dashboard/team-<account>-sales", output)
+        # The private inventory passed to the delete loop retains the real ID.
+        self.assertIn(f"1 dashboard {prefix}sales", self.guard("cleanup")[1])
+
+    def test_failed_or_pending_source_never_passes_a_matching_manifest(self):
+        for status in ("UPDATE_SUCCESSFUL", "CREATION_FAILED", "UPDATE_FAILED", "CREATION_IN_PROGRESS", None):
+            with self.subTest(status=status):
+                payload = json.dumps([status, {"Bucket": "example-private", "Key": "manifest.json"}])
+                code, output = self.guard("manifest", payload)
+                self.assertEqual(code == 0, status == "UPDATE_SUCCESSFUL")
+                self.assertEqual("manifest matches" in output, code == 0)
+                self.assertNotIn("example-private", output)
+
+    def test_independent_job_and_dashboard_status(self):
+        for step, status, expected in (("job", "SUCCESSFUL", 0), ("job", "FAILED", 1),
+                                       ("dashboard", "UPDATE_SUCCESSFUL", 0),
+                                       ("dashboard", "CREATION_SUCCESSFUL", 0),
+                                       ("dashboard", "UPDATE_FAILED", 1), ("dashboard", "", 1)):
+            with self.subTest(step=step, status=status):
+                code, output = self.guard(step, status + "\n")
+                self.assertEqual(code, expected, output)
 
     def test_private_manifest_comparison(self):
         for bucket, expected in (("example-private", 0), ("different-private", 1)):
