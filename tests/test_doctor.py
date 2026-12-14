@@ -1,5 +1,8 @@
 import ast
+from fnmatch import fnmatchcase
+import json
 import os
+import re
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -37,6 +40,39 @@ class DoctorTests(unittest.TestCase):
             actions.update(a.split(":")[1] for a, _ in pairs if a.startswith("quicksight:"))
         self.assertEqual(observed - actions, set())
         self.assertEqual(actions, doctor.QS_ACTIONS)
+
+    def test_live_validation_policies_cover_doctor_reads_and_migration_actions(self):
+        guide = Path(__file__).resolve().parents[1] / "docs" / "live-validation.md"
+        blocks = re.findall(r"```json\s+(.*?)```", guide.read_text(encoding="utf-8"), re.S)
+        source, target = blocks
+        plan = dict(CONFIG, plan_id="reviewed", override_parameters={}, planned_assets=[
+            "dashboard/board.json", "dataset/data.json", "datasource/sales.json"])
+        with patch.object(doctor, "Runner") as factory, patch.dict(os.environ, {"QS_MIGRATE_REQUIRE_BACKUP": "0"}):
+            runner = factory.return_value
+            runner.partition = "aws"
+            runner.probe.return_value = ("OK", "offline", {"Account": TARGET, "Arn": USER})
+            runner.decisions = {}
+            reports = [
+                (source, "SOURCE", doctor.diagnose(CONFIG, steps=["export"])),
+                (target, "TARGET", doctor.diagnose(CONFIG, plan, steps=["apply", "verify"], key=TRUSTED_KEY)),
+            ]
+
+        def values(value):
+            return [value] if isinstance(value, str) else value
+
+        for block, side, report in reports:
+            policy = block.replace(side + "_REGION", REGION).replace(side + "_ACCOUNT", TARGET)
+            statements = json.loads(policy.replace("APPROVAL_KEY_ARN", TRUSTED_KEY))["Statement"]
+            pairs = {(action, resource) for stmt in statements if stmt["Effect"] == "Allow"
+                     for action in values(stmt["Action"]) for resource in values(stmt["Resource"])}
+            for row in report["checks"]:
+                if row["action"] in ("sts:GetCallerIdentity", "inventory"):
+                    continue
+                resources = {pattern for action, pattern in pairs if action == row["action"]}
+                with self.subTest(side=side, action=row["action"]):
+                    self.assertTrue(any(fnmatchcase(row["resource"], pattern) for pattern in resources))
+                    if row["resource"] != "*":
+                        self.assertNotIn("*", resources)
 
     def test_import_retry_checks_exact_job_arn_and_staging_needs_no_delete(self):
         plan = {"plan_id": "reviewed", "planned_assets": ["dashboard/board.json"], "override_parameters": {},

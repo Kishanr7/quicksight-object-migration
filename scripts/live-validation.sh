@@ -27,7 +27,7 @@ WORKDIR="${WORKDIR:-./live-validation}"
 log() { printf '\n== %s\n' "$*"; }
 GUARD="$(cd "$(dirname "$0")" && pwd)/live_validation.py"
 guard() { python "$GUARD" "$@"; }
-show() {
+command_line() {
   local arg hide=0
   printf '+'
   for arg in "$@"; do
@@ -39,6 +39,7 @@ show() {
   done
   printf '\n'
 }
+show() { command_line "$@" | guard redact; }
 run() {
   show "$@"
   if [ "$DRY_RUN" != 1 ]; then "$@" 2>&1 | guard redact; fi
@@ -71,13 +72,14 @@ if [ "${1:-}" = cleanup ]; then
   [ -f plan.json ] && [ -f diff.txt ] && [ -f migration.json ] || { echo "plan.json, diff.txt and migration.json not found in $WORKDIR; nothing to clean."; exit 1; }
   assets="$(guard cleanup | tr -d '\r')"
   echo "Reviewed target matches. Planned assets (only supported types will be deleted):"
-  printf '%s\n' "$assets"
+  printf '%s\n' "$assets" | guard redact
+  echo "Check the numbered lines against private diff.txt before confirming."
   confirm "Delete the supported assets listed above?"
   if [ "$DRY_RUN" != 1 ]; then mv applied.txt cleanup-started.txt; fi
   for kind in dashboard analysis dataset datasource; do
-    while read -r k ident; do
+    while read -r number k ident; do
       [ "$k" = "$kind" ] || continue
-      confirm "Delete $kind $ident?"
+      confirm "Delete the $kind on line $number of diff.txt?"
       case $kind in
         dashboard)  aws_target quicksight delete-dashboard --dashboard-id "$ident" ;;
         analysis)   aws_target quicksight delete-analysis --analysis-id "$ident" --force-delete-without-recovery ;;
@@ -86,12 +88,19 @@ if [ "${1:-}" = cleanup ]; then
       esac
     done <<< "$assets"
   done
-  grep -Ev '^(dashboard|analysis|dataset|datasource) ' <<< "$assets" | sed 's/^/Delete by hand (not handled here): /' || true
+  if grep -qEv '^[0-9]+ (dashboard|analysis|dataset|datasource) ' <<< "$assets"; then
+    echo "Other asset types listed above require manual review."
+  fi
   echo "Also remove: local files in $WORKDIR, any staged objects under qs-migrate/, test IAM roles and the test KMS key (see docs/live-validation.md)."
   exit 0
 fi
 
 log "0. Config"
+if [ -z "$APPROVAL_KEY_ARN" ]; then
+  # Default only when unset. Even an empty runner allowlist must fail closed.
+  export QS_MIGRATE_UNSIGNED_ACCOUNTS="${QS_MIGRATE_UNSIGNED_ACCOUNTS-$TARGET_ACCOUNT}"
+  guard unsigned
+fi
 if [ "$DRY_RUN" != 1 ] && [ ! -f migration.json ]; then
   python - <<'PY'
 import json, os
@@ -149,7 +158,6 @@ if [ -n "$APPROVAL_KEY_ARN" ]; then
     --key-arn "$APPROVAL_KEY_ARN" --output approval.json
   APPLY_AUTH=(--approval approval.json --trusted-key-arn "$APPROVAL_KEY_ARN")
 else
-  export QS_MIGRATE_UNSIGNED_ACCOUNTS="$TARGET_ACCOUNT"  # unsigned apply only for this account
   if [ "$DRY_RUN" = 1 ]; then REVIEWED_ID="<reviewed-plan-id>"
   else read -r -p "Paste the plan_id you reviewed in step 4: " REVIEWED_ID </dev/tty; fi
   APPLY_AUTH=(--unsigned-plan-id "$REVIEWED_ID")
@@ -168,16 +176,19 @@ run qs-migrate verify --plan plan.json
 log "9. Independent check with the AWS CLI (read-only; does not use qs-migrate)"
 TARGET_DASHBOARD="${PREFIX}${DASHBOARD_ID}"
 TARGET_SOURCE="${PREFIX}${SOURCE_DATASOURCE_ID}"
-aws_target quicksight describe-asset-bundle-import-job --asset-bundle-import-job-id "qsm-$(plan_id)" \
+read_back() {
+  local check="$1"; shift
+  local cmd=(aws quicksight "$1" --profile "$TARGET_PROFILE" --region "$TARGET_REGION"
+    --aws-account-id "$TARGET_ACCOUNT" "${@:2}")
+  show "${cmd[@]}"
+  if [ "$DRY_RUN" != 1 ]; then "${cmd[@]}" 2>&1 | guard "$check"; fi
+}
+read_back job describe-asset-bundle-import-job --asset-bundle-import-job-id "qsm-$(plan_id)" \
   --query JobStatus --output text
-aws_target quicksight describe-dashboard --dashboard-id "$TARGET_DASHBOARD" \
+read_back dashboard describe-dashboard --dashboard-id "$TARGET_DASHBOARD" \
   --query 'Dashboard.Version.Status' --output text
-manifest_cmd=(aws quicksight describe-data-source --profile "$TARGET_PROFILE" --region "$TARGET_REGION"
-  --aws-account-id "$TARGET_ACCOUNT" --data-source-id "$TARGET_SOURCE"
-  --query 'DataSource.[Status,DataSourceParameters.S3Parameters.ManifestFileLocation]' --output json)
-show "${manifest_cmd[@]}"
-if [ "$DRY_RUN" != 1 ]; then "${manifest_cmd[@]}" 2>&1 | guard manifest; fi
-echo "Expect SUCCESSFUL, CREATION_SUCCESSFUL and a matching manifest."
+read_back manifest describe-data-source --data-source-id "$TARGET_SOURCE" \
+  --query 'DataSource.[Status,DataSourceParameters.S3Parameters.ManifestFileLocation]' --output json
 
 log "10. Rerun apply: it must resume the existing job and import nothing new"
 confirm "Rerun the same apply command?"
