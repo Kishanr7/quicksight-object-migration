@@ -74,6 +74,20 @@ def documented_commands(path):
 
 
 class DocumentationTests(unittest.TestCase):
+    def test_documented_boto3_requirement_matches_package(self):
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            self.skipTest("tomllib requires Python 3.11")
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        requirement = next(dep for dep in project["dependencies"] if re.match(r"boto3\b", dep))
+        for name in ("README.md", "CHANGELOG.md"):
+            with self.subTest(name=name):
+                # The changelog lists the newest requirement first and retains older releases.
+                documented = re.search(r"`(boto3[<>=][^`\n]+)`", (ROOT / name).read_text(encoding="utf-8"))
+                self.assertIsNotNone(documented)
+                self.assertEqual(documented.group(1), requirement)
+
     def test_pages_exist(self):
         for name in ("commands", "approvals", "data-sources", "backup-restore", "operations", "live-validation"):
             self.assertTrue((ROOT / "docs" / f"{name}.md").is_file(), name)

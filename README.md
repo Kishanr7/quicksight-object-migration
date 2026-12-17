@@ -49,7 +49,7 @@ python -m pip install quicksight-object-migration
 
 > **Release status.** PyPI currently has 0.4.1. This README and `docs/` describe 0.5.0, which is on `main` and not yet released. To use it now, install from source: `python -m pip install "git+https://github.com/Kishanr7/quicksight-object-migration.git"`.
 
-The wheel includes the offline bundle checks from qs-preflight, so there is no separate dependency. 0.5.0 requires `boto3>=1.44.19,<2` at runtime (installed automatically) and `setuptools>=84.2.1` for source builds. Update CI images or Lambda environments pinned to older boto3 before upgrading. Export, apply and verify use the AWS credential chain or named profiles. `plan` needs no AWS access with `--offline`.
+The wheel includes the offline bundle checks from qs-preflight, so there is no separate dependency. 0.5.0 requires `boto3>=1.44.23,<2` at runtime (installed automatically) and `setuptools>=84.2.1` for source builds. Update CI images or Lambda environments pinned to older boto3 before upgrading. Export, apply and verify use the AWS credential chain or named profiles. `plan` needs no AWS access with `--offline`.
 
 ## Quick start
 
